@@ -1,0 +1,122 @@
+#pragma once
+
+#include "database.h"
+#include "indexer.h"
+#include "types.h"
+
+#include <windows.h>
+#include <string>
+#include <vector>
+
+namespace docvault {
+
+class MainWindow {
+public:
+    MainWindow() = default;
+    ~MainWindow();
+
+    bool create(HINSTANCE hInstance, int nCmdShow);
+
+private:
+    static LRESULT CALLBACK static_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT wnd_proc(UINT msg, WPARAM wParam, LPARAM lParam);
+
+    void init_controls();
+    void layout_controls(int client_w, int client_h);
+    void apply_font(HWND ctrl);
+
+    void on_browse_folder();
+    void on_clear_paths_storage();
+    void on_start_scan();
+    void on_stop_scan();
+    void on_open_settings();
+    void on_open_instructions();
+    void on_run_search();
+    void on_clear_filters();
+    void on_selection_changed();
+    void on_save_metadata();
+    void on_open_selected_pdf();
+    void on_show_selected_in_explorer();
+    void on_reocr_selected(bool force_ai);
+    void on_delete_selected();
+    void on_copy_selected_path();
+    void on_column_click(int col_idx);
+    void on_listview_context_menu(POINT screen_pt);
+    void on_index_progress(const IndexProgress& prog);
+
+    void populate_saved_paths_ui();
+    void populate_listview();
+    void populate_detail_pane(const DocumentRecord* doc);
+    void update_status_bar(const std::string& extra_msg = "");
+    const DocumentRecord* selected_document() const;
+
+    std::string get_control_text(HWND ctrl) const;
+    void set_control_text(HWND ctrl, const std::string& utf8);
+
+    HINSTANCE hInstance_ = nullptr;
+    HWND hwnd_ = nullptr;
+    HFONT ui_font_ = nullptr;
+    HFONT bold_font_ = nullptr;
+    HFONT mono_font_ = nullptr;
+
+    // Top folder bar
+    HWND lbl_folder_ = nullptr;
+    HWND cmb_folders_ = nullptr;
+    HWND btn_browse_ = nullptr;
+    HWND btn_clear_paths_ = nullptr;
+    HWND btn_scan_ = nullptr;
+    HWND btn_stop_ = nullptr;
+    HWND btn_settings_ = nullptr;
+    HWND btn_help_ = nullptr;
+
+    // Search & filter bar
+    HWND lbl_search_ = nullptr;
+    HWND edt_search_ = nullptr;
+    HWND lbl_type_ = nullptr;
+    HWND cmb_type_ = nullptr;
+    HWND chk_date_ = nullptr;
+    HWND dtp_from_ = nullptr;
+    HWND lbl_to_ = nullptr;
+    HWND dtp_to_ = nullptr;
+    HWND btn_clear_ = nullptr;
+
+    // Main split: ListView (left) + Detail Panel (right)
+    HWND lv_results_ = nullptr;
+
+    HWND grp_detail_ = nullptr;
+    HWND lbl_det_file_ = nullptr;
+    HWND lbl_det_date_ = nullptr;
+    HWND edt_det_date_ = nullptr;
+    HWND lbl_det_type_ = nullptr;
+    HWND cmb_det_type_ = nullptr;
+    HWND lbl_det_vendor_ = nullptr;
+    HWND edt_det_vendor_ = nullptr;
+    HWND lbl_det_docnum_ = nullptr;
+    HWND edt_det_docnum_ = nullptr;
+    HWND lbl_det_items_ = nullptr;
+    HWND edt_det_items_ = nullptr;
+    HWND lbl_det_notes_ = nullptr;
+    HWND edt_det_notes_ = nullptr;
+    HWND btn_save_meta_ = nullptr;
+    HWND btn_open_pdf_ = nullptr;
+    HWND btn_show_folder_ = nullptr;
+    HWND btn_reocr_ = nullptr;
+    HWND lbl_det_ocr_ = nullptr;
+    HWND edt_det_ocr_ = nullptr;
+
+    // Bottom progress + status bar
+    HWND progress_bar_ = nullptr;
+    HWND status_bar_ = nullptr;
+
+    Database db_;
+    FolderIndexer indexer_;
+    AppSettings settings_;
+    std::vector<std::string> saved_paths_;
+    std::vector<DocumentRecord> results_;
+    int selected_index_ = -1;
+    int sort_col_ = 0;
+    bool sort_asc_ = false;
+    bool updating_detail_ = false;
+};
+
+} // namespace docvault
