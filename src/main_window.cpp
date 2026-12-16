@@ -1,6 +1,8 @@
 #include "main_window.h"
 #include "help_dialog.h"
 #include "pdf_ocr.h"
+#include "pdf_tools.h"
+#include "pdf_tools_dialog.h"
 #include "settings_dialog.h"
 #include "text_utils.h"
 
@@ -24,7 +26,9 @@ enum CtrlId {
     ID_BTN_BROWSE,
     ID_BTN_CLEAR_PATHS,
     ID_BTN_SCAN,
+    ID_BTN_UPGRADE_SCAN,
     ID_BTN_STOP,
+    ID_BTN_PDF_TOOLS,
     ID_BTN_SETTINGS,
     ID_BTN_HELP,
 
@@ -37,6 +41,9 @@ enum CtrlId {
 
     ID_LV_RESULTS,
 
+    ID_EDT_DET_FILENAME,
+    ID_BTN_RENAME_FILE,
+    ID_BTN_AUTONAME_FILE,
     ID_EDT_DET_DATE,
     ID_CMB_DET_TYPE,
     ID_EDT_DET_VENDOR,
@@ -55,6 +62,9 @@ enum CtrlId {
     // Context menu IDs
     ID_CTX_OPEN = 3001,
     ID_CTX_EXPLORER,
+    ID_CTX_RENAME,
+    ID_CTX_AUTONAME,
+    ID_CTX_PDF_TOOLS,
     ID_CTX_REOCR,
     ID_CTX_REOCR_AI,
     ID_CTX_COPY_PATH,
@@ -104,11 +114,218 @@ bool pick_folder_dialog(HWND owner, std::wstring& out_folder) {
     return ok;
 }
 
+// Subclass for inline file name typing box so pressing Enter triggers Rename
+LRESULT CALLBACK rename_edit_subclass_proc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+    UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, rename_edit_subclass_proc, uIdSubclass);
+    } else if (msg == WM_KEYDOWN && wParam == VK_RETURN) {
+        HWND parent = reinterpret_cast<HWND>(dwRefData);
+        if (parent) {
+            SendMessageW(parent, WM_COMMAND, MAKEWPARAM(ID_BTN_RENAME_FILE, BN_CLICKED), 0);
+        }
+        return 0;
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+// Modal "Rename File" dialog with a typing box pre-selecting the filename stem
+struct RenameDlgState {
+    HFONT font = nullptr;
+    std::wstring folder_path;
+    std::wstring initial_name;
+    std::wstring result_name;
+    bool accepted = false;
+    bool done = false;
+    HWND hEdit = nullptr;
+};
+
+enum RenameDlgCtrlId {
+    ID_RNDLG_EDIT = 2601,
+    ID_RNDLG_OK,
+    ID_RNDLG_CANCEL
+};
+
+LRESULT CALLBACK rename_dlg_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<RenameDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_CREATE: {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            st = reinterpret_cast<RenameDlgState*>(cs->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+
+            auto make = [&](const wchar_t* cls, const wchar_t* text, DWORD style, DWORD exStyle,
+                            int x, int y, int w, int h, int id) -> HWND {
+                HWND c = CreateWindowExW(exStyle, cls, text, WS_CHILD | WS_VISIBLE | style,
+                                         x, y, w, h, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                         cs->hInstance, nullptr);
+                if (st->font) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
+                return c;
+            };
+
+            std::wstring folder_lbl = L"Folder: " + st->folder_path;
+            make(L"STATIC", folder_lbl.c_str(), SS_PATHELLIPSIS, 0, 16, 14, 438, 20, 0);
+            make(L"STATIC", L"New file name (.pdf is kept automatically if omitted):", 0, 0, 16, 40, 438, 20, 0);
+            st->hEdit = make(L"EDIT", st->initial_name.c_str(),
+                             ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE,
+                             16, 64, 438, 26, ID_RNDLG_EDIT);
+
+            make(L"BUTTON", L"Rename", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 274, 104, 86, 28, ID_RNDLG_OK);
+            make(L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, 0, 368, 104, 86, 28, ID_RNDLG_CANCEL);
+
+            // Focus the typing box and select the filename stem before ".pdf"
+            SetFocus(st->hEdit);
+            size_t dot_pos = st->initial_name.find_last_of(L'.');
+            if (dot_pos != std::wstring::npos && dot_pos > 0) {
+                SendMessageW(st->hEdit, EM_SETSEL, 0, static_cast<LPARAM>(dot_pos));
+            } else {
+                SendMessageW(st->hEdit, EM_SETSEL, 0, -1);
+            }
+            return 0;
+        }
+
+        case WM_COMMAND: {
+            int id = LOWORD(wParam);
+            int code = HIWORD(wParam);
+            if (!st) break;
+            if (id == ID_RNDLG_OK && code == BN_CLICKED) {
+                int len = GetWindowTextLengthW(st->hEdit);
+                std::wstring buf(static_cast<size_t>(len > 0 ? len : 0) + 1, L'\0');
+                if (len > 0) GetWindowTextW(st->hEdit, buf.data(), len + 1);
+                buf.resize(static_cast<size_t>(len > 0 ? len : 0));
+                st->result_name = buf;
+                st->accepted = true;
+                st->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (id == ID_RNDLG_CANCEL && code == BN_CLICKED) {
+                st->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_CLOSE:
+            if (st) st->done = true;
+            DestroyWindow(hwnd);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool show_rename_dialog(HWND parent, HINSTANCE hInstance, HFONT ui_font,
+                        const std::wstring& folder_path, const std::wstring& current_name,
+                        std::string& out_new_name_utf8) {
+    static bool registered = false;
+    const wchar_t* kCls = L"DocVaultRenameDlgClass";
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = rename_dlg_proc;
+        wc.hInstance = hInstance;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.lpszClassName = kCls;
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+
+    RenameDlgState st;
+    st.font = ui_font;
+    st.folder_path = folder_path;
+    st.initial_name = current_name;
+
+    RECT pr{};
+    GetWindowRect(parent, &pr);
+    const int dlg_w = 486;
+    const int dlg_h = 186;
+    int x = pr.left + ((pr.right - pr.left) - dlg_w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - dlg_h) / 2;
+    if (x < 20) x = 20;
+    if (y < 20) y = 20;
+
+    EnableWindow(parent, FALSE);
+    HWND hDlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        kCls,
+        L"Rename PDF File",
+        WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE,
+        x, y, dlg_w, dlg_h,
+        parent, nullptr, hInstance, &st);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN) {
+            if (msg.wParam == VK_ESCAPE) {
+                SendMessageW(hDlg, WM_CLOSE, 0, 0);
+                continue;
+            }
+            if (msg.wParam == VK_RETURN) {
+                SendMessageW(hDlg, WM_COMMAND, MAKEWPARAM(ID_RNDLG_OK, BN_CLICKED), 0);
+                continue;
+            }
+        }
+        if (!IsDialogMessageW(hDlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    EnableWindow(parent, TRUE);
+    SetForegroundWindow(parent);
+
+    if (st.accepted) {
+        out_new_name_utf8 = wide_to_utf8(st.result_name);
+        return true;
+    }
+    return false;
+}
+
+bool validate_windows_filename(const std::wstring& name, std::wstring& out_reason) {
+    if (name.empty()) {
+        out_reason = L"File name cannot be empty.";
+        return false;
+    }
+    if (name == L"." || name == L"..") {
+        out_reason = L"File name cannot be '.' or '..'.";
+        return false;
+    }
+    const std::wstring illegal = L"<>:\"/\\|?*";
+    for (wchar_t ch : name) {
+        if (ch < 0x20 || illegal.find(ch) != std::wstring::npos) {
+            out_reason = L"File name contains invalid Windows characters (< > : \" / \\ | ? *).";
+            return false;
+        }
+    }
+    if (name.back() == L' ' || name.back() == L'.') {
+        out_reason = L"File name cannot end with a space or dot.";
+        return false;
+    }
+    return true;
+}
+
+std::wstring format_win32_error(DWORD err_code) {
+    wchar_t* msg_buf = nullptr;
+    DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS;
+    DWORD len = FormatMessageW(flags, nullptr, err_code, 0, reinterpret_cast<LPWSTR>(&msg_buf), 0, nullptr);
+    std::wstring res;
+    if (len > 0 && msg_buf) {
+        res.assign(msg_buf, len);
+        while (!res.empty() && (res.back() == L'\r' || res.back() == L'\n')) res.pop_back();
+    }
+    if (msg_buf) LocalFree(msg_buf);
+    return res;
+}
+
 } // namespace
 
 MainWindow::~MainWindow() {
     indexer_.cancel();
     indexer_.wait();
+    shutdown_paddle_worker();
     db_.close();
     if (ui_font_) DeleteObject(ui_font_);
     if (bold_font_) DeleteObject(bold_font_);
@@ -139,6 +356,23 @@ bool MainWindow::create(HINSTANCE hInstance, int nCmdShow) {
                 break;
             }
         }
+    }
+
+    // Auto-detect PaddleOCR Python executable and PaddleOCR-main folder
+    // Always prefer local .venv-paddle if installed and saved path points to a system Python
+    {
+        std::string detected_py = detect_default_paddle_python();
+        bool detected_is_venv = (detected_py.find(".venv-paddle") != std::string::npos);
+        bool saved_is_venv = (settings_.paddle_python_path.find(".venv-paddle") != std::string::npos);
+        if (settings_.paddle_python_path.empty() || (detected_is_venv && !saved_is_venv)) {
+            if (!detected_py.empty()) {
+                settings_.paddle_python_path = detected_py;
+                db_.save_settings(settings_);
+            }
+        }
+    }
+    if (settings_.paddle_ocr_dir.empty()) {
+        settings_.paddle_ocr_dir = detect_default_paddle_dir();
     }
 
     WNDCLASSEXW wc{};
@@ -221,9 +455,11 @@ void MainWindow::init_controls() {
     lbl_folder_      = make(L"STATIC", L"PDF Paths (0):", SS_CENTERIMAGE, 0, 0);
     cmb_folders_     = make(L"COMBOBOX", L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP, 0, ID_CMB_FOLDERS);
     btn_browse_      = make(L"BUTTON", L"Add Path...", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_BROWSE);
-    btn_clear_paths_ = make(L"BUTTON", L"Clear Paths Storage", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_CLEAR_PATHS);
+    btn_clear_paths_ = make(L"BUTTON", L"Clear Paths", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_CLEAR_PATHS);
     btn_scan_        = make(L"BUTTON", L"Index / Scan", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, ID_BTN_SCAN);
+    btn_upgrade_scan_= make(L"BUTTON", L"Upgrade OCR", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_UPGRADE_SCAN);
     btn_stop_        = make(L"BUTTON", L"Stop", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_STOP);
+    btn_pdf_tools_   = make(L"BUTTON", L"PDF Tools...", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_PDF_TOOLS);
     btn_settings_    = make(L"BUTTON", L"Settings...", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_SETTINGS);
     btn_help_        = make(L"BUTTON", L"Instructions", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_HELP);
     EnableWindow(btn_stop_, FALSE);
@@ -292,6 +528,13 @@ void MainWindow::init_controls() {
     lbl_det_file_ = make(L"STATIC", L"(Select a document from the list)", SS_PATHELLIPSIS | SS_CENTERIMAGE, 0, 0);
     if (bold_font_) SendMessageW(lbl_det_file_, WM_SETFONT, reinterpret_cast<WPARAM>(bold_font_), TRUE);
 
+    lbl_det_filename_ = make(L"STATIC", L"File Name:", SS_CENTERIMAGE, 0, 0);
+    edt_det_filename_ = make(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, ID_EDT_DET_FILENAME);
+    SendMessageW(edt_det_filename_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Type new PDF file name..."));
+    SetWindowSubclass(edt_det_filename_, rename_edit_subclass_proc, 1, reinterpret_cast<DWORD_PTR>(hwnd_));
+    btn_rename_file_  = make(L"BUTTON", L"Rename", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_RENAME_FILE);
+    btn_autoname_file_= make(L"BUTTON", L"Auto", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_AUTONAME_FILE);
+
     lbl_det_date_   = make(L"STATIC", L"Issue Date:", SS_CENTERIMAGE, 0, 0);
     edt_det_date_   = make(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, ID_EDT_DET_DATE);
     SendMessageW(edt_det_date_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"YYYY-MM-DD"));
@@ -355,18 +598,20 @@ void MainWindow::layout_controls(int W, int H) {
 
     // Row 1: Folder Bar
     int y = pad;
-    int right_buttons_w = 80 + 6 + 130 + 6 + 94 + 6 + 50 + 6 + 74 + 6 + 84;
-    int folder_lbl_w = 90;
-    int folder_cmb_w = (std::max)(120, W - 2 * pad - folder_lbl_w - 6 - right_buttons_w - 6);
+    int right_buttons_w = 72 + 5 + 78 + 5 + 84 + 5 + 86 + 5 + 44 + 5 + 80 + 5 + 68 + 5 + 76;
+    int folder_lbl_w = 84;
+    int folder_cmb_w = (std::max)(100, W - 2 * pad - folder_lbl_w - 5 - right_buttons_w - 5);
     int x = pad;
-    MoveWindow(lbl_folder_, x, y, folder_lbl_w, row_h, TRUE); x += folder_lbl_w + 6;
-    MoveWindow(cmb_folders_, x, y + 1, folder_cmb_w, 220, TRUE); x += folder_cmb_w + 6;
-    MoveWindow(btn_browse_, x, y, 80, row_h, TRUE); x += 80 + 6;
-    MoveWindow(btn_clear_paths_, x, y, 130, row_h, TRUE); x += 130 + 6;
-    MoveWindow(btn_scan_, x, y, 94, row_h, TRUE); x += 94 + 6;
-    MoveWindow(btn_stop_, x, y, 50, row_h, TRUE); x += 50 + 6;
-    MoveWindow(btn_settings_, x, y, 74, row_h, TRUE); x += 74 + 6;
-    MoveWindow(btn_help_, x, y, 84, row_h, TRUE);
+    MoveWindow(lbl_folder_, x, y, folder_lbl_w, row_h, TRUE); x += folder_lbl_w + 5;
+    MoveWindow(cmb_folders_, x, y + 1, folder_cmb_w, 220, TRUE); x += folder_cmb_w + 5;
+    MoveWindow(btn_browse_, x, y, 72, row_h, TRUE); x += 72 + 5;
+    MoveWindow(btn_clear_paths_, x, y, 78, row_h, TRUE); x += 78 + 5;
+    MoveWindow(btn_scan_, x, y, 84, row_h, TRUE); x += 84 + 5;
+    MoveWindow(btn_upgrade_scan_, x, y, 86, row_h, TRUE); x += 86 + 5;
+    MoveWindow(btn_stop_, x, y, 44, row_h, TRUE); x += 44 + 5;
+    MoveWindow(btn_pdf_tools_, x, y, 80, row_h, TRUE); x += 80 + 5;
+    MoveWindow(btn_settings_, x, y, 68, row_h, TRUE); x += 68 + 5;
+    MoveWindow(btn_help_, x, y, 76, row_h, TRUE);
 
     // Row 2: Search & Filter Bar
     y += row_h + 8;
@@ -400,7 +645,16 @@ void MainWindow::layout_controls(int W, int H) {
     int iw = det_w - 24;
     int dy = main_y + 22;
 
-    MoveWindow(lbl_det_file_, ix, dy, iw, 22, TRUE); dy += 26;
+    MoveWindow(lbl_det_file_, ix, dy, iw, 20, TRUE); dy += 24;
+
+    // Inline File Name typing box + Rename + Auto-Name buttons
+    int rename_btn_w = 62;
+    int auto_btn_w = 44;
+    MoveWindow(lbl_det_filename_,  ix, dy, 66, 22, TRUE);
+    MoveWindow(edt_det_filename_,  ix + 68, dy, iw - 68 - rename_btn_w - auto_btn_w - 10, 23, TRUE);
+    MoveWindow(btn_rename_file_,   ix + iw - rename_btn_w - auto_btn_w - 4, dy - 1, rename_btn_w, 25, TRUE);
+    MoveWindow(btn_autoname_file_, ix + iw - auto_btn_w, dy - 1, auto_btn_w, 25, TRUE);
+    dy += 30;
 
     // Issue Date + Type side-by-side
     int half_w = (iw - 10) / 2;
@@ -529,7 +783,29 @@ void MainWindow::on_clear_paths_storage() {
     update_status_bar("Cleared all stored folder paths.");
 }
 
-void MainWindow::on_start_scan() {
+void MainWindow::on_upgrade_scan() {
+    if (indexer_.is_running()) return;
+
+    std::wstring eng_name = (settings_.ocr_engine == OcrEngine::PaddleOCR)
+        ? L"PaddleOCR (PP-OCRv5 GPU/CPU)"
+        : L"Tesseract OCR";
+
+    std::wstring prompt =
+        L"Re-scan previously indexed PDFs using " + eng_name + L"?\n\n"
+        L"• YES = Upgrade ONLY old scans from other engines (skips digital PDFs & already-upgraded files).\n"
+        L"• NO  = Force fresh OCR on ALL PDFs in your stored folders.\n"
+        L"• CANCEL = Do nothing.\n\n"
+        L"(Your manually edited metadata fields will be preserved.)";
+
+    int choice = MessageBoxW(hwnd_, prompt.c_str(), L"Upgrade / Re-Scan OCR", MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (choice == IDYES) {
+        on_start_scan(ScanMode::UpgradeOcr);
+    } else if (choice == IDNO) {
+        on_start_scan(ScanMode::ForceAll);
+    }
+}
+
+void MainWindow::on_start_scan(ScanMode mode) {
     // If the user typed/pasted a path manually into the ComboBox, persist it too
     std::string typed = trim(get_control_text(cmb_folders_));
     if (!typed.empty()) {
@@ -544,23 +820,36 @@ void MainWindow::on_start_scan() {
         MessageBoxW(hwnd_, L"Please add at least one PDF folder first using Add Path...", L"DocVault", MB_OK | MB_ICONINFORMATION);
         return;
     }
-    if (!settings_.prefer_embedded_text && !verify_tesseract_path(settings_.tesseract_path)) {
-        MessageBoxW(hwnd_,
-                    utf8_to_wide("Tesseract OCR was not found at:\n" + settings_.tesseract_path +
-                                 "\n\nPlease open Settings... and point to tesseract.exe.").c_str(),
-                    L"Tesseract Not Found", MB_OK | MB_ICONWARNING);
-        return;
+    if (!settings_.prefer_embedded_text || mode != ScanMode::NewOnly) {
+        if (settings_.ocr_engine == OcrEngine::PaddleOCR) {
+            std::string p_err;
+            if (!verify_paddle_setup(settings_, p_err)) {
+                MessageBoxW(hwnd_, utf8_to_wide(p_err).c_str(), L"PaddleOCR Not Ready", MB_OK | MB_ICONWARNING);
+                return;
+            }
+        } else if (!verify_tesseract_path(settings_.tesseract_path)) {
+            MessageBoxW(hwnd_,
+                        utf8_to_wide("Tesseract OCR was not found at:\n" + settings_.tesseract_path +
+                                     "\n\nPlease open Settings... and point to tesseract.exe.").c_str(),
+                        L"Tesseract Not Found", MB_OK | MB_ICONWARNING);
+            return;
+        }
     }
 
     EnableWindow(btn_scan_, FALSE);
+    EnableWindow(btn_upgrade_scan_, FALSE);
     EnableWindow(btn_clear_paths_, FALSE);
     EnableWindow(btn_stop_, TRUE);
     EnableWindow(btn_reocr_, FALSE);
-    SendMessageW(progress_bar_, PBM_SETRANGE32, 0, 100);
+    EnableWindow(edt_det_filename_, FALSE);
+    EnableWindow(btn_rename_file_, FALSE);
+    EnableWindow(btn_autoname_file_, FALSE);
+    SendMessageW(progress_bar_, PBM_SETRANGE32, 0, 1000);
     SendMessageW(progress_bar_, PBM_SETPOS, 0, 0);
+    last_live_refresh_tick_ = GetTickCount64();
 
     HWND target = hwnd_;
-    indexer_.start_folder_scan(&db_, settings_, saved_paths_, [target](const IndexProgress& p) {
+    indexer_.start_folder_scan(&db_, settings_, saved_paths_, mode, [target](const IndexProgress& p) {
         auto* copy = new IndexProgress(p);
         PostMessageW(target, WM_APP_PROGRESS, 0, reinterpret_cast<LPARAM>(copy));
     });
@@ -574,7 +863,23 @@ void MainWindow::on_stop_scan() {
 void MainWindow::on_open_settings() {
     if (show_settings_dialog(hwnd_, hInstance_, ui_font_, settings_)) {
         db_.save_settings(settings_);
-        update_status_bar("Settings saved.");
+        if (!indexer_.is_running()) {
+            shutdown_paddle_worker();
+        }
+        std::string eng_label = (settings_.ocr_engine == OcrEngine::PaddleOCR) ? "PaddleOCR (PP-OCRv5)" : "Tesseract OCR";
+        update_status_bar("Settings saved. Active OCR engine: " + eng_label);
+    }
+}
+
+void MainWindow::on_open_pdf_tools() {
+    std::string def_folder = !saved_paths_.empty() ? saved_paths_.back() : settings_.watch_folder;
+    PdfToolsOutcome out = show_pdf_tools_dialog(
+        hwnd_, hInstance_, ui_font_, settings_, selected_document(), results_, def_folder);
+    if (out.did_action && !out.status_message.empty()) {
+        update_status_bar(out.status_message);
+    }
+    if (out.request_rescan && !indexer_.is_running() && !saved_paths_.empty()) {
+        on_start_scan(ScanMode::NewOnly);
     }
 }
 
@@ -660,6 +965,9 @@ void MainWindow::populate_detail_pane(const DocumentRecord* doc) {
     updating_detail_ = true;
     BOOL en = (doc != nullptr) ? TRUE : FALSE;
 
+    EnableWindow(edt_det_filename_, en && !indexer_.is_running());
+    EnableWindow(btn_rename_file_, en && !indexer_.is_running());
+    EnableWindow(btn_autoname_file_, en && !indexer_.is_running());
     EnableWindow(edt_det_date_, en);
     EnableWindow(cmb_det_type_, en);
     EnableWindow(edt_det_vendor_, en);
@@ -673,6 +981,7 @@ void MainWindow::populate_detail_pane(const DocumentRecord* doc) {
 
     if (!doc) {
         SetWindowTextW(lbl_det_file_, L"(Select a document from the list)");
+        SetWindowTextW(edt_det_filename_, L"");
         SetWindowTextW(lbl_det_ocr_, L"Extracted Text / Matching Pages (read-only):");
         SetWindowTextW(edt_det_date_, L"");
         SendMessageW(cmb_det_type_, CB_SETCURSEL, 3, 0);
@@ -683,6 +992,7 @@ void MainWindow::populate_detail_pane(const DocumentRecord* doc) {
         SetWindowTextW(edt_det_ocr_, L"");
     } else {
         SetWindowTextW(lbl_det_file_, utf8_to_wide(doc->file_path).c_str());
+        SetWindowTextW(edt_det_filename_, utf8_to_wide(doc->file_name).c_str());
         set_control_text(edt_det_date_, doc->issue_date);
 
         int sel = 3;
@@ -750,6 +1060,141 @@ void MainWindow::on_save_metadata() {
     update_status_bar("Saved edits for " + updated.file_name);
 }
 
+void MainWindow::on_rename_inline() {
+    if (!selected_document() || indexer_.is_running()) return;
+    std::string typed = get_control_text(edt_det_filename_);
+    perform_rename_document(typed);
+}
+
+void MainWindow::on_auto_name_suggest() {
+    const DocumentRecord* doc = selected_document();
+    if (!doc || indexer_.is_running()) return;
+    std::string suggested = suggest_smart_filename(*doc);
+    std::wstring wsug = utf8_to_wide(suggested);
+    SetWindowTextW(edt_det_filename_, wsug.c_str());
+    SetFocus(edt_det_filename_);
+    size_t dot = wsug.find_last_of(L'.');
+    SendMessageW(edt_det_filename_, EM_SETSEL, 0, (dot != std::wstring::npos && dot > 0) ? static_cast<LPARAM>(dot) : -1);
+    update_status_bar("Suggested name filled — press Enter or click Rename to apply.");
+}
+
+void MainWindow::on_rename_dialog() {
+    const DocumentRecord* doc = selected_document();
+    if (!doc || indexer_.is_running()) return;
+
+    std::filesystem::path old_path(utf8_to_wide(doc->file_path));
+    std::string new_name_utf8;
+    if (show_rename_dialog(hwnd_, hInstance_, ui_font_,
+                           old_path.parent_path().wstring(),
+                           utf8_to_wide(doc->file_name),
+                           new_name_utf8)) {
+        perform_rename_document(new_name_utf8);
+    }
+}
+
+bool MainWindow::perform_rename_document(const std::string& requested_name) {
+    if (selected_index_ < 0 || selected_index_ >= static_cast<int>(results_.size())) return false;
+    if (indexer_.is_running()) {
+        MessageBoxW(hwnd_, L"Please wait for indexing to finish before renaming files.", L"DocVault", MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
+
+    DocumentRecord& cur_doc = results_[static_cast<size_t>(selected_index_)];
+    std::string cleaned = trim(requested_name);
+    std::wstring w_new_name = utf8_to_wide(cleaned);
+
+    std::wstring invalid_reason;
+    if (!validate_windows_filename(w_new_name, invalid_reason)) {
+        MessageBoxW(hwnd_, invalid_reason.c_str(), L"Invalid File Name", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+
+    // Automatically keep .pdf extension if the user omitted it
+    std::wstring lower_name = w_new_name;
+    std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(), ::towlower);
+    if (lower_name.size() < 4 || lower_name.compare(lower_name.size() - 4, 4, L".pdf") != 0) {
+        w_new_name += L".pdf";
+    }
+    if (w_new_name == L".pdf") {
+        MessageBoxW(hwnd_, L"Please enter a file name before .pdf.", L"Invalid File Name", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+
+    std::string final_name = wide_to_utf8(w_new_name);
+    if (final_name == cur_doc.file_name) {
+        SetWindowTextW(edt_det_filename_, w_new_name.c_str());
+        update_status_bar("File name unchanged.");
+        return true;
+    }
+
+    std::filesystem::path old_path(utf8_to_wide(cur_doc.file_path));
+    std::filesystem::path new_path = old_path.parent_path() / w_new_name;
+    std::string new_utf8_path = wide_to_utf8(new_path.wstring());
+
+    std::error_code ec;
+    if (!std::filesystem::exists(old_path, ec)) {
+        MessageBoxW(hwnd_, (L"Original file was not found on disk:\n" + old_path.wstring()).c_str(),
+                    L"Rename Failed", MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    // Check case-only rename vs colliding with a different existing file
+    std::wstring old_lower = old_path.filename().wstring();
+    std::wstring new_lower = w_new_name;
+    std::transform(old_lower.begin(), old_lower.end(), old_lower.begin(), ::towlower);
+    std::transform(new_lower.begin(), new_lower.end(), new_lower.begin(), ::towlower);
+    bool case_only_rename = (old_lower == new_lower);
+
+    if (!case_only_rename && std::filesystem::exists(new_path, ec)) {
+        MessageBoxW(hwnd_, (L"A file with that name already exists in this folder:\n" + w_new_name).c_str(),
+                    L"Rename Failed", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+
+    if (auto existing_db = db_.find_by_path(new_utf8_path)) {
+        if (existing_db->id != cur_doc.id) {
+            MessageBoxW(hwnd_, L"Another indexed document already uses that file path in the database.",
+                        L"Rename Failed", MB_OK | MB_ICONWARNING);
+            return false;
+        }
+    }
+
+    if (!MoveFileW(old_path.c_str(), new_path.c_str())) {
+        DWORD err = GetLastError();
+        std::wstring msg = L"Could not rename the PDF file on disk.\n\n";
+        if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION || err == ERROR_ACCESS_DENIED) {
+            msg += L"Make sure the PDF is not currently open in a PDF viewer or another program.\n\n";
+        }
+        std::wstring win_err = format_win32_error(err);
+        if (!win_err.empty()) msg += L"Details: " + win_err;
+        MessageBoxW(hwnd_, msg.c_str(), L"Rename Failed", MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    // Update SQLite record & FTS5 search index (rollback disk rename if DB update fails)
+    int64_t new_mtime = cur_doc.modified_time;
+    if (!db_.update_file_path(cur_doc.id, new_utf8_path, final_name, new_mtime)) {
+        MoveFileW(new_path.c_str(), old_path.c_str());
+        MessageBoxW(hwnd_, L"Failed to update the database after renaming. File name was restored.",
+                    L"Rename Failed", MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    int saved_idx = selected_index_;
+    cur_doc.file_path = new_utf8_path;
+    cur_doc.file_name = final_name;
+
+    populate_listview();
+    if (saved_idx >= 0 && saved_idx < static_cast<int>(results_.size())) {
+        ListView_SetItemState(lv_results_, saved_idx, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(lv_results_, saved_idx, FALSE);
+        selected_index_ = saved_idx;
+        populate_detail_pane(&results_[static_cast<size_t>(saved_idx)]);
+    }
+    update_status_bar("Renamed file to \"" + final_name + "\"");
+    return true;
+}
+
 void MainWindow::on_open_selected_pdf() {
     const DocumentRecord* doc = selected_document();
     if (!doc) return;
@@ -777,11 +1222,15 @@ void MainWindow::on_reocr_selected(bool force_ai) {
     }
 
     EnableWindow(btn_scan_, FALSE);
+    EnableWindow(btn_upgrade_scan_, FALSE);
     EnableWindow(btn_clear_paths_, FALSE);
     EnableWindow(btn_stop_, TRUE);
     EnableWindow(btn_reocr_, FALSE);
-    SendMessageW(progress_bar_, PBM_SETRANGE32, 0, 100);
-    SendMessageW(progress_bar_, PBM_SETPOS, 10, 0);
+    EnableWindow(edt_det_filename_, FALSE);
+    EnableWindow(btn_rename_file_, FALSE);
+    EnableWindow(btn_autoname_file_, FALSE);
+    SendMessageW(progress_bar_, PBM_SETRANGE32, 0, 1000);
+    SendMessageW(progress_bar_, PBM_SETPOS, 50, 0);
 
     HWND target = hwnd_;
     indexer_.start_single_file(&db_, settings_, doc->file_path, force_ai, [target](const IndexProgress& p) {
@@ -849,6 +1298,9 @@ void MainWindow::on_listview_context_menu(POINT screen_pt) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_CTX_OPEN, L"Open PDF");
     AppendMenuW(menu, MF_STRING, ID_CTX_EXPLORER, L"Show in Explorer");
+    AppendMenuW(menu, MF_STRING | (indexer_.is_running() ? MF_GRAYED : 0), ID_CTX_RENAME, L"Rename File...\tF2");
+    AppendMenuW(menu, MF_STRING | (indexer_.is_running() ? MF_GRAYED : 0), ID_CTX_AUTONAME, L"Smart Auto-Name Suggestion");
+    AppendMenuW(menu, MF_STRING, ID_CTX_PDF_TOOLS, L"PDF Tools (Searchable, Compress, Split, Redact)...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_CTX_REOCR, L"Re-OCR This File");
     AppendMenuW(menu, MF_STRING, ID_CTX_REOCR_AI, L"Re-analyze with AI");
@@ -862,27 +1314,67 @@ void MainWindow::on_listview_context_menu(POINT screen_pt) {
 
 void MainWindow::on_index_progress(const IndexProgress& prog) {
     if (prog.total_files > 0) {
-        int pct = (prog.current_file * 100) / prog.total_files;
-        if (prog.finished) pct = 100;
-        SendMessageW(progress_bar_, PBM_SETPOS, pct, 0);
+        double file_frac = 0.0;
+        if (prog.finished) {
+            file_frac = 1.0;
+        } else {
+            double page_frac = (prog.total_pages > 0)
+                ? (static_cast<double>(prog.current_page) / static_cast<double>(prog.total_pages))
+                : 0.0;
+            file_frac = (static_cast<double>((std::max)(prog.current_file - 1, 0)) + page_frac) /
+                        static_cast<double>(prog.total_files);
+        }
+        int pos = (std::clamp)(static_cast<int>(file_frac * 1000.0), 0, 1000);
+        SendMessageW(progress_bar_, PBM_SETPOS, pos, 0);
     }
 
     std::string msg = prog.status_message;
     if (!prog.finished && prog.total_files > 0) {
         msg = "[" + std::to_string(prog.current_file) + "/" + std::to_string(prog.total_files) + "] " + msg;
+        if (prog.pages_per_sec > 0.05) {
+            char sp[32]{};
+            std::snprintf(sp, sizeof(sp), "  |  %.1f pg/s", prog.pages_per_sec);
+            msg += sp;
+        }
+        if (prog.eta_seconds > 0) {
+            int mins = prog.eta_seconds / 60;
+            int secs = prog.eta_seconds % 60;
+            char eta[32]{};
+            if (mins > 0) std::snprintf(eta, sizeof(eta), "  |  ETA ~%dm %02ds", mins, secs);
+            else std::snprintf(eta, sizeof(eta), "  |  ETA ~%ds", secs);
+            msg += eta;
+        }
     }
-    update_status_bar(msg);
 
     if (prog.finished) {
         EnableWindow(btn_scan_, TRUE);
+        EnableWindow(btn_upgrade_scan_, TRUE);
         EnableWindow(btn_clear_paths_, !saved_paths_.empty());
         EnableWindow(btn_stop_, FALSE);
         EnableWindow(btn_reocr_, selected_document() != nullptr);
+        EnableWindow(edt_det_filename_, selected_document() != nullptr);
+        EnableWindow(btn_rename_file_, selected_document() != nullptr);
+        EnableWindow(btn_autoname_file_, selected_document() != nullptr);
         on_run_search();
         update_status_bar(prog.status_message);
-    } else if (prog.newly_indexed > 0 && prog.current_page == 0) {
-        // Refresh count occasionally while scanning
+    } else {
+        // Stream newly indexed/upgraded results into the table every ~1.5s without stealing focus
+        ULONGLONG now = GetTickCount64();
+        if (prog.doc_completed && (now - last_live_refresh_tick_ >= 1500)) {
+            last_live_refresh_tick_ = now;
+            HWND focused = GetFocus();
+            if (focused != edt_search_ && focused != edt_det_filename_) {
+                on_run_search();
+            }
+        }
+
         update_status_bar(msg);
+        // Show live scan counters in status bar middle pane
+        std::wstring counters = L"New:" + std::to_wstring(prog.newly_indexed) +
+                                L" Upgr:" + std::to_wstring(prog.upgraded) +
+                                L" Skip:" + std::to_wstring(prog.skipped);
+        if (prog.errors > 0) counters += L" Err:" + std::to_wstring(prog.errors);
+        SendMessageW(status_bar_, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(counters.c_str()));
     }
 }
 
@@ -936,13 +1428,17 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wParam, LPARAM lParam) {
             int code = HIWORD(wParam);
 
             switch (id) {
-                case ID_BTN_BROWSE:     if (code == BN_CLICKED) on_browse_folder(); return 0;
-                case ID_BTN_CLEAR_PATHS:if (code == BN_CLICKED) on_clear_paths_storage(); return 0;
-                case ID_BTN_SCAN:       if (code == BN_CLICKED) on_start_scan(); return 0;
-                case ID_BTN_STOP:       if (code == BN_CLICKED) on_stop_scan(); return 0;
-                case ID_BTN_SETTINGS:   if (code == BN_CLICKED) on_open_settings(); return 0;
-                case ID_BTN_HELP:       if (code == BN_CLICKED) on_open_instructions(); return 0;
-                case ID_BTN_CLEAR:      if (code == BN_CLICKED) on_clear_filters(); return 0;
+                case ID_BTN_BROWSE:       if (code == BN_CLICKED) on_browse_folder(); return 0;
+                case ID_BTN_CLEAR_PATHS:  if (code == BN_CLICKED) on_clear_paths_storage(); return 0;
+                case ID_BTN_SCAN:         if (code == BN_CLICKED) on_start_scan(ScanMode::NewOnly); return 0;
+                case ID_BTN_UPGRADE_SCAN: if (code == BN_CLICKED) on_upgrade_scan(); return 0;
+                case ID_BTN_STOP:         if (code == BN_CLICKED) on_stop_scan(); return 0;
+                case ID_BTN_PDF_TOOLS:    if (code == BN_CLICKED) on_open_pdf_tools(); return 0;
+                case ID_BTN_SETTINGS:     if (code == BN_CLICKED) on_open_settings(); return 0;
+                case ID_BTN_HELP:         if (code == BN_CLICKED) on_open_instructions(); return 0;
+                case ID_BTN_CLEAR:        if (code == BN_CLICKED) on_clear_filters(); return 0;
+                case ID_BTN_RENAME_FILE:  if (code == BN_CLICKED) on_rename_inline(); return 0;
+                case ID_BTN_AUTONAME_FILE:if (code == BN_CLICKED) on_auto_name_suggest(); return 0;
                 case ID_BTN_SAVE_META:  if (code == BN_CLICKED) on_save_metadata(); return 0;
                 case ID_BTN_OPEN_PDF:   if (code == BN_CLICKED) on_open_selected_pdf(); return 0;
                 case ID_BTN_SHOW_FOLDER:if (code == BN_CLICKED) on_show_selected_in_explorer(); return 0;
@@ -969,6 +1465,9 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wParam, LPARAM lParam) {
 
                 case ID_CTX_OPEN:      on_open_selected_pdf(); return 0;
                 case ID_CTX_EXPLORER:  on_show_selected_in_explorer(); return 0;
+                case ID_CTX_RENAME:    on_rename_dialog(); return 0;
+                case ID_CTX_AUTONAME:  on_auto_name_suggest(); return 0;
+                case ID_CTX_PDF_TOOLS: on_open_pdf_tools(); return 0;
                 case ID_CTX_REOCR:     on_reocr_selected(false); return 0;
                 case ID_CTX_REOCR_AI:  on_reocr_selected(true); return 0;
                 case ID_CTX_COPY_PATH: on_copy_selected_path(); return 0;
@@ -997,6 +1496,11 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wParam, LPARAM lParam) {
                     POINT pt{};
                     GetCursorPos(&pt);
                     on_listview_context_menu(pt);
+                } else if (nm->code == LVN_KEYDOWN) {
+                    auto* kd = reinterpret_cast<NMLVKEYDOWN*>(lParam);
+                    if (kd->wVKey == VK_F2) {
+                        on_rename_dialog();
+                    }
                 }
             } else if ((nm->idFrom == ID_DTP_FROM || nm->idFrom == ID_DTP_TO) && nm->code == DTN_DATETIMECHANGE) {
                 on_run_search();

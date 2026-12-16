@@ -1,0 +1,6 @@
+* text=auto eol=lf
+
+# Vendored assets
+app/core/src/main/resources/static/css/fonts/* linguist-vendored
+
+frontend/src/editor/core/tests/test-fixtures/signature-*.pdf binary

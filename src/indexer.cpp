@@ -7,6 +7,7 @@
 #include <winrt/base.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <unordered_set>
 #include <vector>
@@ -21,6 +22,41 @@ bool is_pdf_extension(const fs::path& p) {
     std::wstring ext = p.extension().wstring();
     std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
     return ext == L".pdf";
+}
+
+bool engine_needs_upgrade(const std::string& existing_engine, OcrEngine target_engine) {
+    // Pure digital text extracted cleanly via PDFium doesn't need OCR upgrade
+    if (existing_engine == "pdfium:text") return false;
+    if (target_engine == OcrEngine::PaddleOCR) {
+        return existing_engine.find("paddleocr") == std::string::npos;
+    }
+    return existing_engine.find("tesseract") == std::string::npos;
+}
+
+void update_speed_and_eta(
+    std::chrono::steady_clock::time_point scan_start,
+    int ocr_files_done,
+    IndexProgress& prog) {
+    auto now = std::chrono::steady_clock::now();
+    double elapsed_sec = std::chrono::duration<double>(now - scan_start).count();
+    if (elapsed_sec >= 0.4 && prog.pages_done_total > 0) {
+        prog.pages_per_sec = static_cast<double>(prog.pages_done_total) / elapsed_sec;
+    } else {
+        prog.pages_per_sec = 0.0;
+    }
+
+    int files_done = prog.newly_indexed + prog.upgraded + prog.skipped + prog.errors;
+    if (elapsed_sec >= 1.5 && files_done > 0 && prog.total_files > files_done) {
+        // Estimate ETA based on files handled so far
+        double rate_files = static_cast<double>(ocr_files_done > 0 ? files_done : 1) / elapsed_sec;
+        if (rate_files > 0.001) {
+            prog.eta_seconds = static_cast<int>((prog.total_files - files_done) / rate_files);
+        } else {
+            prog.eta_seconds = -1;
+        }
+    } else {
+        prog.eta_seconds = -1;
+    }
 }
 
 } // namespace
@@ -44,8 +80,10 @@ void FolderIndexer::process_one_pdf(
     Database* db,
     const AppSettings& settings,
     const std::wstring& pdf_path,
-    bool force_reocr,
+    ScanMode mode,
     bool force_ai,
+    std::chrono::steady_clock::time_point scan_start,
+    int& ocr_files_done,
     IndexProgress& prog,
     const ProgressCallback& on_progress) {
 
@@ -53,6 +91,7 @@ void FolderIndexer::process_one_pdf(
     std::string utf8_path = wide_to_utf8(p.wstring());
     std::string utf8_name = wide_to_utf8(p.filename().wstring());
     prog.current_file_name = utf8_name;
+    prog.doc_completed = false;
 
     std::string hash_hex;
     int64_t fsize = 0, mtime = 0;
@@ -63,37 +102,54 @@ void FolderIndexer::process_one_pdf(
         return;
     }
 
-    // "OCR once per file" check
-    if (!force_reocr) {
-        if (auto existing = db->find_by_path(utf8_path)) {
-            if (existing->file_hash == hash_hex) {
-                prog.skipped++;
-                prog.status_message = "Skipped (already indexed): " + utf8_name;
-                if (on_progress) on_progress(prog);
-                return;
-            }
+    std::optional<DocumentRecord> existing = db->find_by_path(utf8_path);
+    bool is_upgrade = false;
+
+    if (mode == ScanMode::NewOnly) {
+        if (existing && existing->file_hash == hash_hex) {
+            prog.skipped++;
+            prog.status_message = "Skipped (already indexed): " + utf8_name;
+            update_speed_and_eta(scan_start, ocr_files_done, prog);
+            if (on_progress) on_progress(prog);
+            return;
         }
-        // Check if an identical file was moved/renamed
         if (auto by_hash = db->find_by_hash(hash_hex)) {
             if (!fs::exists(fs::path(utf8_to_wide(by_hash->file_path)))) {
                 db->update_file_path(by_hash->id, utf8_path, utf8_name, mtime);
                 prog.skipped++;
                 prog.status_message = "Updated moved file path: " + utf8_name;
+                update_speed_and_eta(scan_start, ocr_files_done, prog);
                 if (on_progress) on_progress(prog);
                 return;
             }
         }
+    } else if (mode == ScanMode::UpgradeOcr) {
+        if (existing && existing->file_hash == hash_hex) {
+            if (!engine_needs_upgrade(existing->ocr_engine, settings.ocr_engine)) {
+                prog.skipped++;
+                prog.status_message = "Already upgraded: " + utf8_name;
+                update_speed_and_eta(scan_start, ocr_files_done, prog);
+                if (on_progress) on_progress(prog);
+                return;
+            }
+            is_upgrade = true;
+        }
+    } else if (mode == ScanMode::ForceAll) {
+        if (existing) is_upgrade = true;
     }
 
     prog.current_page = 0;
     prog.total_pages = 0;
-    prog.status_message = "OCR: " + utf8_name;
+    prog.status_message = (is_upgrade ? "Upgrading: " : "Scanning: ") + utf8_name;
+    update_speed_and_eta(scan_start, ocr_files_done, prog);
     if (on_progress) on_progress(prog);
 
     bool use_ai = (force_ai || settings.ai_provider != AiProvider::None) &&
                   settings.ai_provider != AiProvider::None &&
                   !trim(settings.ai_api_key).empty();
     bool keep_png = use_ai && settings.ai_send_first_page_image;
+
+    int pages_before_file = prog.pages_done_total;
 
     OcrResult ocr = ocr_pdf_file(
         pdf_path,
@@ -103,7 +159,11 @@ void FolderIndexer::process_one_pdf(
         [&](int cur_p, int tot_p, const std::string& stage) {
             prog.current_page = cur_p;
             prog.total_pages = tot_p;
-            prog.status_message = stage + ": " + utf8_name + " (page " + std::to_string(cur_p) + "/" + std::to_string(tot_p) + ")";
+            prog.pages_done_total = pages_before_file + cur_p;
+            prog.doc_completed = false;
+            prog.status_message = stage + ": " + utf8_name +
+                                  " (p." + std::to_string(cur_p) + "/" + std::to_string(tot_p) + ")";
+            update_speed_and_eta(scan_start, ocr_files_done, prog);
             if (on_progress) on_progress(prog);
         });
 
@@ -125,6 +185,9 @@ void FolderIndexer::process_one_pdf(
         if (on_progress) on_progress(prog);
         return;
     }
+
+    prog.pages_done_total = pages_before_file + (std::max)(ocr.indexed_pages, 1);
+    ++ocr_files_done;
 
     DocumentRecord doc;
     doc.file_path = utf8_path;
@@ -153,14 +216,32 @@ void FolderIndexer::process_one_pdf(
         }
     }
 
+    // Preserve manual metadata edits when upgrading/re-scanning unless user explicitly forced AI
+    if (existing && existing->user_edited && !force_ai) {
+        doc.doc_type = existing->doc_type;
+        doc.issue_date = existing->issue_date;
+        doc.vendor = existing->vendor;
+        doc.doc_number = existing->doc_number;
+        doc.items = existing->items;
+        doc.notes = existing->notes;
+        doc.user_edited = true;
+    }
+
     std::string db_err;
     if (db->upsert_document(doc, ocr.pages, db_err)) {
-        prog.newly_indexed++;
-        prog.status_message = "Indexed: " + utf8_name;
+        if (is_upgrade) {
+            prog.upgraded++;
+            prog.status_message = "Upgraded (" + ocr.engine_used + "): " + utf8_name;
+        } else {
+            prog.newly_indexed++;
+            prog.status_message = "Indexed (" + ocr.engine_used + "): " + utf8_name;
+        }
+        prog.doc_completed = true;
     } else {
         prog.errors++;
         prog.status_message = "DB error on " + utf8_name + ": " + db_err;
     }
+    update_speed_and_eta(scan_start, ocr_files_done, prog);
     if (on_progress) on_progress(prog);
 }
 
@@ -168,6 +249,7 @@ bool FolderIndexer::start_folder_scan(
     Database* db,
     const AppSettings& settings,
     const std::vector<std::string>& folders,
+    ScanMode mode,
     ProgressCallback on_progress) {
 
     if (running_.load()) return false;
@@ -176,8 +258,10 @@ bool FolderIndexer::start_folder_scan(
     cancel_.store(false);
     running_.store(true);
 
-    worker_ = std::thread([this, db, settings, folders, on_progress]() {
+    worker_ = std::thread([this, db, settings, folders, mode, on_progress]() {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        auto scan_start = std::chrono::steady_clock::now();
+        int ocr_files_done = 0;
 
         IndexProgress prog;
         prog.status_message = "Scanning stored folders for PDFs...";
@@ -263,15 +347,23 @@ bool FolderIndexer::start_folder_scan(
                 break;
             }
             prog.current_file = static_cast<int>(i + 1);
-            process_one_pdf(db, settings, pdf_files[i], false, false, prog, on_progress);
+            process_one_pdf(db, settings, pdf_files[i], mode, false, scan_start, ocr_files_done, prog, on_progress);
         }
 
         prog.finished = true;
+        prog.doc_completed = false;
+        prog.eta_seconds = 0;
+        double elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - scan_start).count();
+        char time_buf[32]{};
+        std::snprintf(time_buf, sizeof(time_buf), "%.1fs", elapsed_sec);
+
         if (prog.cancelled) {
-            prog.status_message = "Cancelled. Indexed: " + std::to_string(prog.newly_indexed) +
+            prog.status_message = "Cancelled (" + std::string(time_buf) + "). New: " + std::to_string(prog.newly_indexed) +
+                                  ", Upgraded: " + std::to_string(prog.upgraded) +
                                   ", Skipped: " + std::to_string(prog.skipped);
         } else {
-            prog.status_message = "Done! Newly indexed: " + std::to_string(prog.newly_indexed) +
+            prog.status_message = "Done in " + std::string(time_buf) + "! New: " + std::to_string(prog.newly_indexed) +
+                                  ", Upgraded: " + std::to_string(prog.upgraded) +
                                   ", Skipped: " + std::to_string(prog.skipped) +
                                   ", Errors: " + std::to_string(prog.errors);
         }
@@ -298,11 +390,13 @@ bool FolderIndexer::start_single_file(
 
     worker_ = std::thread([this, db, settings, file_path, force_ai, on_progress]() {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        auto scan_start = std::chrono::steady_clock::now();
+        int ocr_files_done = 0;
 
         IndexProgress prog;
         prog.total_files = 1;
         prog.current_file = 1;
-        process_one_pdf(db, settings, utf8_to_wide(file_path), true, force_ai, prog, on_progress);
+        process_one_pdf(db, settings, utf8_to_wide(file_path), ScanMode::ForceAll, force_ai, scan_start, ocr_files_done, prog, on_progress);
 
         prog.finished = true;
         running_.store(false);

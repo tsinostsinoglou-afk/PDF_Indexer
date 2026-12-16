@@ -937,8 +937,16 @@ AppSettings Database::load_settings() {
             std::string k = col_text(st, 0);
             std::string v = col_text(st, 1);
             if (k == "watch_folder") s.watch_folder = v;
+            else if (k == "ocr_engine") s.ocr_engine = ocr_engine_from_string(v);
             else if (k == "tesseract_path" && !v.empty()) s.tesseract_path = v;
             else if (k == "tesseract_langs" && !v.empty()) s.tesseract_langs = v;
+            else if (k == "paddle_python_path") s.paddle_python_path = v;
+            else if (k == "paddle_ocr_dir") s.paddle_ocr_dir = v;
+            else if (k == "paddle_lang" && !v.empty()) s.paddle_lang = v;
+            else if (k == "paddle_device" && !v.empty()) s.paddle_device = v;
+            else if (k == "paddle_fast_mode") s.paddle_fast_mode = (v == "1");
+            else if (k == "paddle_auto_rotate") s.paddle_auto_rotate = (v == "1");
+            else if (k == "ocr_preprocess_scans") s.ocr_preprocess_scans = (v == "1");
             else if (k == "render_dpi") {
                 try { int d = std::stoi(v); if (d >= 100 && d <= 400) s.render_dpi = d; } catch (...) {}
             }
@@ -969,8 +977,16 @@ bool Database::save_settings(const AppSettings& s) {
 
     const std::pair<const char*, std::string> kvs[] = {
         {"watch_folder", s.watch_folder},
+        {"ocr_engine", ocr_engine_to_string(s.ocr_engine)},
         {"tesseract_path", s.tesseract_path},
         {"tesseract_langs", s.tesseract_langs},
+        {"paddle_python_path", s.paddle_python_path},
+        {"paddle_ocr_dir", s.paddle_ocr_dir},
+        {"paddle_lang", s.paddle_lang},
+        {"paddle_device", s.paddle_device},
+        {"paddle_fast_mode", s.paddle_fast_mode ? "1" : "0"},
+        {"paddle_auto_rotate", s.paddle_auto_rotate ? "1" : "0"},
+        {"ocr_preprocess_scans", s.ocr_preprocess_scans ? "1" : "0"},
         {"render_dpi", std::to_string(s.render_dpi)},
         {"ocr_threads", std::to_string(s.ocr_threads)},
         {"max_pages_per_pdf", std::to_string(s.max_pages_per_pdf)},

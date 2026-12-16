@@ -10,6 +10,10 @@ add_executable(DocVault WIN32
     src/text_utils.cpp
     src/database.cpp
     src/pdf_ocr.cpp
+    src/pdf_enhance.cpp
+    src/pdf_tools.cpp
+    src/mobile_scanner.cpp
+    src/pdf_tools_dialog.cpp
     src/doc_parser.cpp
     src/ai_extractor.cpp
     src/indexer.cpp
@@ -56,6 +60,9 @@ target_link_libraries(DocVault PRIVATE
     winhttp
     winsqlite3
     windowsapp
+    windowscodecs
+    ws2_32
+    iphlpapi
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pdfium/lib/pdfium.dll.lib
 )
 
@@ -63,4 +70,7 @@ add_custom_command(TARGET DocVault POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pdfium/bin/pdfium.dll"
         "$<TARGET_FILE_DIR:DocVault>/pdfium.dll"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/paddle_ocr_worker.py"
+        "$<TARGET_FILE_DIR:DocVault>/paddle_ocr_worker.py"
 )

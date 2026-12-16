@@ -27,14 +27,20 @@ private:
 
     void on_browse_folder();
     void on_clear_paths_storage();
-    void on_start_scan();
+    void on_start_scan(ScanMode mode = ScanMode::NewOnly);
+    void on_upgrade_scan();
     void on_stop_scan();
     void on_open_settings();
+    void on_open_pdf_tools();
     void on_open_instructions();
     void on_run_search();
     void on_clear_filters();
     void on_selection_changed();
     void on_save_metadata();
+    void on_rename_inline();
+    void on_auto_name_suggest();
+    void on_rename_dialog();
+    bool perform_rename_document(const std::string& requested_name);
     void on_open_selected_pdf();
     void on_show_selected_in_explorer();
     void on_reocr_selected(bool force_ai);
@@ -65,7 +71,9 @@ private:
     HWND btn_browse_ = nullptr;
     HWND btn_clear_paths_ = nullptr;
     HWND btn_scan_ = nullptr;
+    HWND btn_upgrade_scan_ = nullptr;
     HWND btn_stop_ = nullptr;
+    HWND btn_pdf_tools_ = nullptr;
     HWND btn_settings_ = nullptr;
     HWND btn_help_ = nullptr;
 
@@ -85,6 +93,10 @@ private:
 
     HWND grp_detail_ = nullptr;
     HWND lbl_det_file_ = nullptr;
+    HWND lbl_det_filename_ = nullptr;
+    HWND edt_det_filename_ = nullptr;
+    HWND btn_rename_file_ = nullptr;
+    HWND btn_autoname_file_ = nullptr;
     HWND lbl_det_date_ = nullptr;
     HWND edt_det_date_ = nullptr;
     HWND lbl_det_type_ = nullptr;
@@ -117,6 +129,7 @@ private:
     int sort_col_ = 0;
     bool sort_asc_ = false;
     bool updating_detail_ = false;
+    ULONGLONG last_live_refresh_tick_ = 0;
 };
 
 } // namespace docvault

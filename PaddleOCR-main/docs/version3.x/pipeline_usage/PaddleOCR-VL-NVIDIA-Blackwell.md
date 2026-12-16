@@ -1,0 +1,347 @@
+---
+comments: true
+---
+
+# PaddleOCR-VL NVIDIA SM120 GPU 使用教程
+
+> INFO:
+> 除非另有说明，本教程中提到的 “PaddleOCR-VL” 均指 PaddleOCR-VL 系列模型（如 PaddleOCR-VL-1.8）。特指 PaddleOCR-VL v1 时会明确标注。
+
+本教程适用于计算能力为 12.0（SM120）的 GPU，介绍本地 PaddlePaddle 推理和 CUDA 12.9 API 镜像的部署。GeForce RTX 50 系列和 RTX PRO Blackwell 型号属于这一范围。Blackwell 架构也包括其他计算能力的型号，例如 B200（10.0）、B300（10.3）和 GB10（12.1）。见 [NVIDIA GPU 计算能力表](https://developer.nvidia.com/cuda/gpus)。
+
+此前的 PaddleOCR-VL 精度与速度验证使用 RTX 5070。vLLM 服务使用统一的 NVIDIA VLM 镜像。
+
+教程开始前，**请确认您的 NVIDIA 驱动支持 CUDA 12.9 或以上版本**。
+
+## 本硬件支持的使用目标
+
+请在本硬件教程中按下表继续阅读。
+
+| 目标 | 本硬件上的支持情况 | 从哪里开始阅读 |
+| --- | --- | --- |
+| 本地直接推理 | 支持 | 阅读第 1 节“本地运行环境准备”和第 2 节“快速开始”。 |
+| 客户端 + VLM 推理服务 | 支持 | 先完成本地直接推理，再阅读第 3 节“使用 VLM 推理服务”。 |
+| 完整 API 服务 | 支持 Docker Compose 和手动部署 | 如需 Docker Compose，阅读第 4.1 节；如需手动部署，先完成第 1 节“本地运行环境准备”，然后阅读第 4.2 节；随后继续阅读第 4.3 节客户端调用部分和第 4.4 节产线配置调整部分。 |
+| 模型微调 | 支持 | 阅读第 5 节“模型微调”。 |
+
+如果你只是想先确认本硬件支持哪些推理方式，请参考主教程中的 [PaddleOCR-VL 推理方式与硬件支持矩阵](./PaddleOCR-VL.md#paddleocr-vl-对推理设备的支持情况)。
+
+## 1. 本地运行环境准备
+
+**当前硬件支持的本地运行环境准备方式**
+
+| 本地运行环境准备方式 | 状态 | 说明 |
+| --- | --- | --- |
+| 官方 Docker 镜像 | 支持并提供步骤 | 请继续阅读本节的 1.1。 |
+| 手动安装推理引擎和 PaddleOCR | 支持并提供步骤 | 请继续阅读本节的 1.2。 |
+
+此步骤主要介绍如何搭建 PaddleOCR-VL 的本地运行环境，有以下两种方式，任选一种即可：
+
+- 方法一：使用官方 Docker 镜像。
+
+- 方法二：手动安装推理引擎和 PaddleOCR。
+
+**我们强烈推荐采用 Docker 镜像的方式，以最大程度减少可能出现的环境问题。**
+
+### 1.1 方法一：使用 Docker 镜像
+
+我们推荐使用官方 Docker 镜像（要求 Docker 版本 >= 19.03，机器装配有 GPU 且 NVIDIA 驱动支持 CUDA 12.9 或以上版本）：
+
+```shell
+docker run \
+    -it \
+    --gpus all \
+    --network host \
+    --user root \
+    ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-vl:paddleocr3.8-nvidia-gpu-sm120 \
+    /bin/bash
+# 在容器中调用 PaddleOCR CLI 或 Python API
+```
+
+如果您希望在无法连接互联网的环境中使用 PaddleOCR-VL，请将上述命令中的 `ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-vl:paddleocr3.8-nvidia-gpu-sm120`（镜像的大小约为 10 GB）更换为离线版本镜像 `ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-vl:paddleocr3.8-nvidia-gpu-sm120-offline`（镜像的大小约为 12 GB）。
+
+在联网机器上使用 `docker pull` 拉取离线镜像，执行 `docker save` 导出，再到离线机器上使用 `docker load` 导入。
+
+### 1.2 方法二：手动安装推理引擎和 PaddleOCR
+
+如果您无法使用 Docker，也可以手动安装推理引擎和 PaddleOCR。本文档验证过的 Python 版本范围为 3.9–3.13。
+
+本教程提供 PaddlePaddle 安装步骤；若需使用 Transformers 等其他推理引擎，请参考 [主教程第 1.2 节](./PaddleOCR-VL.md#manual-install-inference-engine-and-paddleocr)。
+
+**我们强烈推荐您在虚拟环境中安装 PaddleOCR-VL，以避免发生依赖冲突。** 例如，使用 Python venv 标准库创建虚拟环境：
+
+```shell
+# 创建虚拟环境
+python -m venv .venv_paddleocr
+# 激活环境
+source .venv_paddleocr/bin/activate
+```
+
+执行如下命令完成安装：
+
+```shell
+# 注意这里安装的是 cu129 的 PaddlePaddle
+python -m pip install paddlepaddle-gpu==3.2.1 -i https://www.paddlepaddle.org.cn/packages/stable/cu129/
+python -m pip install -U "paddleocr[doc-parser]>=3.8.0,<3.9.0"
+```
+
+> **请注意安装 3.2.1 及以上版本的飞桨框架。**
+
+## 2. 快速开始
+
+请参考 [PaddleOCR-VL 使用教程 - 2. 快速开始](./PaddleOCR-VL.md#2)。
+
+## 3. 使用 VLM 推理服务
+
+本节介绍如何在 SM120 GPU 上启动 vLLM 推理服务。
+
+### 3.1 启动 VLM 推理服务
+
+> IMPORTANT:
+> 按照本节说明启动的服务仅负责 PaddleOCR-VL 流程中的 VLM 推理环节，不提供完整的端到端文档解析 API。强烈不建议直接通过 HTTP 请求或使用 OpenAI 客户端调用该服务处理文档图像。若您需要部署具备 PaddleOCR-VL 完整能力的服务，请参考后文的服务化部署部分。
+
+**当前硬件支持的启动方式**
+
+| 启动方式 | 状态 | 说明 |
+| --- | --- | --- |
+| 官方 Docker 镜像 | 支持并提供步骤 | 请继续阅读本节的 3.1.1。 |
+| 通过 PaddleOCR CLI 安装依赖后启动 | 支持并提供步骤 | 请继续阅读本节的 3.1.2。 |
+| 直接使用推理加速框架启动 | 未验证 | [主教程的原生 vLLM 启动步骤](./PaddleOCR-VL.md#313) |
+
+启动 VLM 推理服务有以下两种方式，任选一种即可：
+
+- 方法一：使用官方 Docker 镜像启动服务。
+
+- 方法二：通过 PaddleOCR CLI 手动安装依赖后启动服务。
+
+**我们强烈推荐采用 Docker 镜像的方式，以最大程度减少可能出现的环境问题。**
+
+#### 3.1.1 方法一：使用 Docker 镜像
+
+PaddleOCR 提供了 Docker 镜像，用于快速启动 vLLM 推理服务。可使用以下命令启动服务（要求 Docker 版本 >= 19.03，机器装配有 GPU 且 NVIDIA 驱动支持 CUDA 12.9 或以上版本）：
+
+```shell
+docker run \
+    -it \
+    --gpus all \
+    --network host \
+    ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-genai-vllm-server:paddleocr3.8-nvidia-gpu-vllm0.19.0 \
+    paddleocr genai_server --model_name PaddleOCR-VL-1.8-0.9B --host 0.0.0.0 --port 8118 --backend vllm
+```
+
+如果您希望在无法连接互联网的环境中启动服务，请将上述命令中的 `ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-genai-vllm-server:paddleocr3.8-nvidia-gpu-vllm0.19.0` 更换为离线版本镜像 `ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-genai-vllm-server:paddleocr3.8-nvidia-gpu-vllm0.19.0-offline`。
+
+启动 vLLM 推理服务时，我们提供了一套默认参数设置。如果您有调整显存占用等更多参数的需求，可以自行配置更多参数。请参考 [3.3.1 服务端参数调整](./PaddleOCR-VL.md#331) 创建配置文件，然后将该文件挂载到容器中，并在启动服务的命令中使用 `backend_config` 指定配置文件，例如：
+
+```shell
+docker run \
+    -it \
+    --rm \
+    --gpus all \
+    --network host \
+    -v ./vllm_config.yml:/tmp/vllm_config.yml \
+    ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-genai-vllm-server:paddleocr3.8-nvidia-gpu-vllm0.19.0 \
+    paddleocr genai_server --model_name PaddleOCR-VL-1.8-0.9B --host 0.0.0.0 --port 8118 --backend vllm --backend_config /tmp/vllm_config.yml
+```
+
+> TIP:
+> `paddleocr3.8-nvidia-gpu-vllm0.19.0` 对应 PaddleOCR 3.8 和 vLLM 0.19.0。带 `-offline` 后缀的镜像内置 VLM 识别模型，可在离线环境中启动。
+
+#### 3.1.2 方法二：通过 PaddleOCR CLI 安装和使用
+
+由于推理加速框架可能与当前环境中的包存在依赖冲突，建议在虚拟环境中安装：
+
+```shell
+# 如果当前存在已激活的虚拟环境，先通过 `deactivate` 取消激活
+# 创建虚拟环境
+python -m venv .venv_vlm
+# 激活环境
+source .venv_vlm/bin/activate
+```
+
+下面的统一 vLLM 安装方式使用 CUDA 12.9，需要 Python 3.10–3.13。
+
+安装 PaddleOCR 及推理加速服务依赖，以 vLLM 为例：
+
+```shell
+# 安装 PaddleOCR
+python -m pip install paddleocr
+# 安装推理加速服务依赖
+PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cu129 paddleocr install_genai_server_deps vllm
+```
+
+`paddleocr install_genai_server_deps` 命令用法：
+
+```shell
+paddleocr install_genai_server_deps <推理加速框架名称>
+```
+
+本教程使用 `vllm` 后端。
+
+> WARNING:
+> 如果版面分析使用 Transformers，请为版面分析和 vLLM 服务使用独立的 Python 环境。
+
+安装完成后，可通过 `paddleocr genai_server` 命令启动服务：
+
+```shell
+paddleocr genai_server --model_name PaddleOCR-VL-1.8-0.9B --backend vllm --port 8118
+```
+
+该命令支持的参数如下：
+
+| 参数                 | 说明                        |
+| ------------------ | ------------------------- |
+| `--model_name`     | 模型名称                      |
+| `--model_dir`      | 模型目录                      |
+| `--host`           | 服务器主机名                    |
+| `--port`           | 服务器端口号                    |
+| `--backend`        | 此处使用 `vllm` 后端 |
+| `--backend_config` | 可指定 YAML 文件，包含后端配置        |
+
+### 3.2 客户端使用方法
+
+客户端调用方式请参考 [PaddleOCR-VL 使用教程 - 3.2 客户端使用方法](./PaddleOCR-VL.md#32)。如需在当前硬件上运行客户端，请注意指定 `device="gpu"`。
+
+### 3.3 性能调优
+
+请参考[PaddleOCR-VL 使用教程 - 3.3 性能调优](./PaddleOCR-VL.md#33)。
+
+## 4. 服务化部署
+
+**当前硬件支持的部署方式**
+
+| 部署方式 | 状态 | 说明 |
+| --- | --- | --- |
+| Docker Compose 部署 | 支持并提供步骤 | 请继续阅读本节的 4.1。 |
+| 手动部署 | 支持 | 请先完成第 1 节“本地运行环境准备”，再继续阅读本节的 4.2。 |
+
+此步骤主要介绍如何将 PaddleOCR-VL 部署为服务并调用，有以下两种方式，任选一种即可：
+
+- 方法一：使用 Docker Compose 部署。
+
+- 方法二：手动安装依赖部署。
+
+> IMPORTANT:
+> 本节所介绍的 PaddleOCR-VL 服务与上一节中的 VLM 推理服务有所区别：后者仅负责完整流程中的一个环节（即 VLM 推理），并作为前者的底层服务被调用。
+
+<a id="sm120-compose"></a>
+### 4.1 方法一：使用 Docker Compose 部署
+
+部署配置位于仓库的 `deploy/paddleocr_vl_docker/accelerators/nvidia-gpu-sm120/` 目录。将 Compose 文件与在线或离线环境文件放在同一目录。 [Compose 文件](https://github.com/PaddlePaddle/PaddleOCR/blob/{{PADDLEOCR_GITHUB_REF}}/deploy/paddleocr_vl_docker/accelerators/nvidia-gpu-sm120/compose.yaml) · [在线 `.env`](https://github.com/PaddlePaddle/PaddleOCR/blob/{{PADDLEOCR_GITHUB_REF}}/deploy/paddleocr_vl_docker/accelerators/nvidia-gpu-sm120/.env) · [离线 `.env.offline`](https://github.com/PaddlePaddle/PaddleOCR/blob/{{PADDLEOCR_GITHUB_REF}}/deploy/paddleocr_vl_docker/accelerators/nvidia-gpu-sm120/.env.offline)
+
+两种配置都使用 SM120 专用的 CUDA 12.9 产线镜像，VLM 则与普通 NVIDIA GPU 共用 vLLM 0.19.0 镜像：
+
+| 模式 | SM120 产线镜像标签 | 通用 NVIDIA VLM 镜像标签 |
+| --- | --- | --- |
+| 在线（`.env`） | `paddleocr3.8-nvidia-gpu-sm120` | `paddleocr3.8-nvidia-gpu-vllm0.19.0` |
+| 离线（`.env.offline`） | `paddleocr3.8-nvidia-gpu-sm120-offline` | `paddleocr3.8-nvidia-gpu-vllm0.19.0-offline` |
+
+在 `compose.yaml` 所在目录执行下列命令，产线 API 默认监听 **8080** 端口。
+
+```shell
+# 拉取在线产线和 VLM 镜像，再启动服务。
+docker compose pull
+docker compose up --pull missing
+```
+
+离线部署时，先在联网机器上拉取两份离线镜像，用 `docker save` 导出并传到目标机器。在目标机器上用 `docker load` 导入后启动服务。
+
+```shell
+# 在联网机器上拉取两份离线镜像。
+docker compose --env-file .env.offline pull
+
+# 在目标机器导入两份离线镜像后启动。
+docker compose --env-file .env.offline up --pull never
+```
+
+`API_IMAGE_TAG_SUFFIX` 选择产线镜像，`VLM_BACKEND` 选择推理后端，`VLM_IMAGE_TAG_SUFFIX` 选择 VLM 镜像。
+
+您可以通过修改 `compose.yaml` 来满足自定义需求，例如：
+
+<details>
+<summary>1. 更改 PaddleOCR-VL 服务的端口</summary>
+
+编辑 <code>compose.yaml</code> 文件中的 <code>paddleocr-vl-api.ports</code> 来更改端口。例如，如果您需要将服务端口更换为 8111，可以进行以下修改：
+
+```diff
+  paddleocr-vl-api:
+    ...
+    ports:
+-     - 8080:8080
++     - 8111:8080
+    ...
+```
+
+</details>
+
+<details>
+<summary>2. 指定 PaddleOCR-VL 服务所使用的 GPU</summary>
+
+编辑 <code>compose.yaml</code> 文件中的 <code>environment</code> 来更改所使用的 GPU。例如，如果您需要使用卡 1 进行部署，可以进行以下修改：
+
+```diff
+  paddleocr-vl-api:
+    ...
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+-             device_ids: ["0"]
++             device_ids: ["1"]
+              capabilities: [gpu]
+    ...
+  paddleocr-vlm-server:
+    ...
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+-             device_ids: ["0"]
++             device_ids: ["1"]
+              capabilities: [gpu]
+    ...
+```
+
+</details>
+
+<details>
+<summary>3. 调整 VLM 服务端配置</summary>
+
+若您想调整 VLM 服务端的配置，可以参考 <a href="./PaddleOCR-VL.md#331">3.3.1 服务端参数调整</a> 生成配置文件。
+
+生成配置文件后，将以下的 <code>paddleocr-vlm-server.volumes</code> 和 <code>paddleocr-vlm-server.command</code> 字段增加到您的 <code>compose.yaml</code> 中。请将 <code>/path/to/your_config.yaml</code> 替换为您的实际配置文件路径。
+
+```yaml
+  paddleocr-vlm-server:
+    ...
+    volumes: /path/to/your_config.yaml:/home/paddleocr/vlm_server_config.yaml
+    command: paddleocr genai_server --model_name PaddleOCR-VL-1.8-0.9B --host 0.0.0.0 --port 8080 --backend vllm --backend_config /home/paddleocr/vlm_server_config.yaml
+    ...
+```
+
+</details>
+
+<details>
+<summary>4. 调整产线相关配置（如模型路径、批处理大小、部署设备等）</summary>
+
+参考 <a href="./PaddleOCR-VL.md#44">4.4 产线配置调整说明</a> 小节。
+
+</details>
+
+### 4.2 方法二：手动部署
+
+请先完成第 1 节“本地运行环境准备”，再参考[PaddleOCR-VL 使用教程 - 4.2 方法二：手动部署](./PaddleOCR-VL.md#42)。
+
+### 4.3 客户端调用方式
+
+请参考[PaddleOCR-VL 使用教程 - 4.3 客户端调用方式](./PaddleOCR-VL.md#43)。
+
+### 4.4 产线配置调整说明
+
+请参考[PaddleOCR-VL 使用教程 - 4.4 产线配置调整说明](./PaddleOCR-VL.md#44)。
+
+## 5. 模型微调
+
+请参考[PaddleOCR-VL 使用教程 - 5. 模型微调](./PaddleOCR-VL.md#5)。

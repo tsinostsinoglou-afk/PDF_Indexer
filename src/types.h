@@ -47,6 +47,11 @@ struct SearchFilter {
     int limit = 500;
 };
 
+enum class OcrEngine {
+    Tesseract = 0,
+    PaddleOCR = 1
+};
+
 enum class AiProvider {
     None = 0,
     Gemini = 1,
@@ -55,10 +60,21 @@ enum class AiProvider {
 
 struct AppSettings {
     std::string watch_folder;
+    OcrEngine ocr_engine = OcrEngine::Tesseract;
     std::string tesseract_path = R"(C:\Program Files\Tesseract-OCR\tesseract.exe)";
     std::string tesseract_langs = "ell+eng";
+
+    // PaddleOCR (PP-OCRv5) settings
+    std::string paddle_python_path;     // Auto-detected (.venv-paddle or Python 3.12)
+    std::string paddle_ocr_dir;         // Auto-detected (PaddleOCR-main)
+    std::string paddle_lang = "el";     // "el" recognizes Greek + English + digits + EUR
+    std::string paddle_device = "auto"; // "auto", "cpu", "gpu:0"
+    bool paddle_fast_mode = true;       // true = PP-OCRv5_mobile_det, false = PP-OCRv5_server_det
+    bool paddle_auto_rotate = false;    // true = auto-rotate upside-down/rotated scans
+    bool ocr_preprocess_scans = true;   // true = auto-deskew & clean crooked/noisy scans before OCR
+
     int render_dpi = 220;
-    int ocr_threads = 0;             // 0 = Auto (2..6 parallel Tesseract workers)
+    int ocr_threads = 0;             // 0 = Auto (2..6 parallel Tesseract workers / CPU threads)
     int max_pages_per_pdf = 0;       // 0 = No limit (index all pages)
     bool skip_over_max_pages = false;// If true & max_pages > 0, skip large PDFs instead of capping
     bool prefer_embedded_text = true;// Extract digital PDF text first via PDFium (instant)
@@ -70,19 +86,42 @@ struct AppSettings {
     bool ai_send_first_page_image = true; // Helps read handwritten technician notes
 };
 
+enum class ScanMode {
+    NewOnly = 0,    // Skip already-indexed unchanged files (default)
+    UpgradeOcr = 1, // Re-OCR previously scanned files that used a different engine (preserves manual edits)
+    ForceAll = 2    // Force fresh OCR on all PDFs (preserves manual edits)
+};
+
 struct IndexProgress {
     int current_file = 0;
     int total_files = 0;
     int current_page = 0;
     int total_pages = 0;
     int newly_indexed = 0;
+    int upgraded = 0;
     int skipped = 0;
     int errors = 0;
+    int pages_done_total = 0;
+    double pages_per_sec = 0.0;
+    int eta_seconds = -1;
+    bool doc_completed = false;
     std::string current_file_name;
     std::string status_message;
     bool finished = false;
     bool cancelled = false;
 };
+
+inline const char* ocr_engine_to_string(OcrEngine e) {
+    switch (e) {
+        case OcrEngine::PaddleOCR: return "paddleocr";
+        default: return "tesseract";
+    }
+}
+
+inline OcrEngine ocr_engine_from_string(const std::string& s) {
+    if (s == "paddleocr") return OcrEngine::PaddleOCR;
+    return OcrEngine::Tesseract;
+}
 
 inline const char* ai_provider_to_string(AiProvider p) {
     switch (p) {

@@ -5,9 +5,12 @@ A lightweight, native Windows desktop application (C++20 + Classic Win32 API) fo
 ## Features
 - **Persistent Multi-Folder Storage:** Every folder added via **Add Path...** (or typed into the **PDF Paths** dropdown) is stored in SQLite (`saved_paths`) and automatically restored whenever you reopen the app—until you click **Clear Paths Storage**.
 - **OCR Once Per File:** Computes a SHA-256 hash (`BCrypt`) for every PDF across all stored folders. Unchanged files are skipped on future scans; moved/renamed files update their path without re-running OCR.
-- **Hybrid PDFium + Multi-Core Parallel OCR:**
-  - Extracts selectable text instantaneously via **Google PDFium** (~1–2 seconds for 1,000-page digital books) and automatically falls back to **multi-core parallel Tesseract OCR** (`ell+eng` Greek + English by default) only on scanned image pages.
+- **Hybrid PDFium + Dual-Engine OCR (PaddleOCR PP-OCRv5 & Tesseract):**
+  - Extracts selectable text instantaneously via **Google PDFium** (~1–2 seconds for 1,000-page digital books) and automatically runs OCR only on scanned image pages.
+  - **PaddleOCR (PP-OCRv5):** Persistent local worker (`scripts/paddle_ocr_worker.py`) backed by `PaddleOCR-main` that keeps neural models warm across pages/PDFs on **NVIDIA GPU (`gpu:0`)** or **CPU (MKL-DNN)**, with Fast (`PP-OCRv5_mobile_det`) and Accurate (`PP-OCRv5_server_det`) modes plus Greek+English (`lang=el`, covering Greek, English, digits, and `€`). Run `.\scripts\setup_paddleocr.ps1` once to install the Python 3.12 environment (`.venv-paddle`).
+  - **Tesseract OCR:** Multi-core parallel fallback (`ell+eng` Greek + English by default).
   - Configurable **Parallel OCR Threads** and **Max Pages / PDF** (cap or skip huge PDFs) in **Settings...**.
+- **In-App File Rename:** Rename any indexed PDF directly from the right-hand **File Name** typing box (`Rename` button or `Enter`) or via **Right-Click -> Rename File...** (`F2`). Safely renames the file on disk and updates SQLite + FTS5 immediately without re-running OCR.
 - **Page-Level Matching & Safe Preview:** Multi-page PDFs and books display exact matched page numbers (e.g., `1024 (p.42,318+)`) in the results list and jump directly to matching pages in the right-hand preview pane without UI lag.
 - **Embedded SQLite + FTS5 Search:** Stores all metadata, issue dates, extracted items, and page text in a portable local `docvault.db` file (next to `DocVault.exe`).
   - Combine any criteria in the search bar with spaces—no operators or prefixes required (e.g., `2026 plaisio toner`, `μελανι 2026-03`), or mix with optional shortcuts (`date:`, `vendor:`, `item:`, `type:`, `doc:`, `file:`).

@@ -120,6 +120,8 @@ std::string extract_issue_date(const std::vector<std::string>& lines, const std:
         std::string norm_line = normalize_for_search(lines[idx]);
         int line_bonus = (idx < 25) ? 4 : 0;
         if (contains_any(norm_line, date_labels)) line_bonus += 10;
+        // Also give label bonus if the previous line was a standalone date header box
+        if (idx > 0 && contains_any(normalize_for_search(lines[idx - 1]), date_labels)) line_bonus += 8;
         if (contains_any(norm_line, bad_labels)) line_bonus -= 8;
 
         // Check YYYY-MM-DD
@@ -188,22 +190,39 @@ std::string extract_issue_date(const std::vector<std::string>& lines, const std:
 std::string extract_doc_number(const std::vector<std::string>& lines) {
     const std::vector<std::string> labels = {
         "invoice no", "invoice #", "inv no", "grn no", "grn #", "receipt no", "order no",
-        "αριθμοσ", "αρ. παραστατικου", "αρ. τιμολογιου", "αρ. δελτιου", "παραστατικο", "σειρα"
+        "αριθμοσ", "αρ. παραστατικου", "αρ. τιμολογιου", "αρ. δελτιου", "παραστατικο", "σειρα", "α/α"
     };
-    const std::regex re_num(R"((?:no\.?|#|αρ\.?|αριθμ\S*|σειρα)?\s*[:\-]?\s*([A-Za-z]{0,4}[\-/]?\d{2,12}(?:[\-/]\d{1,6})?))",
+    const std::regex re_num(R"((?:no\.?|#|αρ\.?|αριθμ\S*|σειρα)?\s*[:\-]?\s*([A-Za-z\x80-\xFF]{0,4}[\-/]?\d{2,12}(?:[\-/]\d{1,6})?))",
                             std::regex::icase);
+    const std::regex re_plain_num(R"(\b([A-Za-z]{0,3}[\-/]?\d{2,12}(?:[\-/]\d{1,6})?)\b)");
 
-    size_t scan_limit = (std::min<size_t>)(lines.size(), 30);
+    size_t scan_limit = (std::min<size_t>)(lines.size(), 35);
     for (size_t i = 0; i < scan_limit; ++i) {
         std::string norm = normalize_for_search(lines[i]);
         if (!contains_any(norm, labels)) continue;
-        // Skip VAT/AFM lines (9-digit Greek AFM)
-        if (norm.find("αφμ") != std::string::npos || norm.find("α.φ.μ") != std::string::npos || norm.find("vat") != std::string::npos)
+        // Skip VAT/AFM/GEMI/MARK lines
+        if (norm.find("αφμ") != std::string::npos || norm.find("α.φ.μ") != std::string::npos ||
+            norm.find("vat") != std::string::npos || norm.find("γεμη") != std::string::npos ||
+            norm.find("μαρκ") != std::string::npos || norm.find("mydata") != std::string::npos)
             continue;
         std::smatch m;
         if (std::regex_search(lines[i], m, re_num)) {
             std::string val = trim(m[1].str());
             if (val.size() >= 2 && val.size() <= 24) return val;
+        }
+        // Look ahead to the next line for Greek invoice two-row header boxes (Label on line i, value on line i+1)
+        if (i + 1 < scan_limit) {
+            std::string next_norm = normalize_for_search(lines[i + 1]);
+            if (next_norm.find("αφμ") == std::string::npos && next_norm.find("α.φ.μ") == std::string::npos &&
+                next_norm.find("μαρκ") == std::string::npos) {
+                if (std::regex_search(lines[i + 1], m, re_plain_num)) {
+                    std::string val = trim(m[1].str());
+                    // Avoid mistaking a date (DD/MM/YYYY) for a doc number
+                    if (val.size() >= 2 && val.size() <= 20 && val.find('/') == std::string::npos) {
+                        return val;
+                    }
+                }
+            }
         }
     }
     return {};
@@ -216,7 +235,8 @@ std::string extract_vendor(const std::vector<std::string>& lines) {
     };
     const std::vector<std::string> skip_words = {
         "τιμολογιο", "δελτιο", "invoice", "receipt", "goods received", "ημερομηνια",
-        "date", "σελιδα", "page", "α.φ.μ", "αφμ", "δ.ο.υ", "τηλ", "tel", "fax", "email", "http", "www."
+        "date", "σελιδα", "page", "α.φ.μ", "αφμ", "δ.ο.υ", "γεμη", "γ.ε.μη", "mydata", "μαρκ",
+        "τηλ", "tel", "fax", "email", "http", "www."
     };
 
     size_t limit = (std::min<size_t>)(lines.size(), 18);

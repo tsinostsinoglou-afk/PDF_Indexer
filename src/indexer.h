@@ -4,6 +4,7 @@
 #include "types.h"
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <string>
 #include <thread>
@@ -24,11 +25,15 @@ public:
     void cancel();
     void wait();
 
-    // Scans one or more folders for PDFs, skips unchanged already-indexed files (by SHA-256), OCRs new ones
+    // Scans one or more folders for PDFs according to ScanMode:
+    // - NewOnly: skips unchanged already-indexed files (by SHA-256)
+    // - UpgradeOcr: re-OCRs previously scanned files from another engine (e.g. Tesseract -> PaddleOCR)
+    // - ForceAll: re-OCRs all PDFs
     bool start_folder_scan(
         Database* db,
         const AppSettings& settings,
         const std::vector<std::string>& folders,
+        ScanMode mode,
         ProgressCallback on_progress);
 
     // Forces fresh OCR + optional AI extraction on a single PDF file
@@ -44,8 +49,10 @@ private:
         Database* db,
         const AppSettings& settings,
         const std::wstring& pdf_path,
-        bool force_reocr,
+        ScanMode mode,
         bool force_ai,
+        std::chrono::steady_clock::time_point scan_start,
+        int& ocr_files_done,
         IndexProgress& prog,
         const ProgressCallback& on_progress);
 

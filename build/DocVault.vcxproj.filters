@@ -13,6 +13,18 @@
     <ClCompile Include="C:\Coding\Scanner troubleshoot\src\pdf_ocr.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\pdf_enhance.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\pdf_tools.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\mobile_scanner.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\pdf_tools_dialog.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="C:\Coding\Scanner troubleshoot\src\doc_parser.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

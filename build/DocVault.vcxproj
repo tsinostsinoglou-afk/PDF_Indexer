@@ -122,6 +122,8 @@
       <Command>setlocal
 "C:\Program Files\CMake\bin\cmake.exe" -E copy_if_different "C:/Coding/Scanner troubleshoot/third_party/pdfium/bin/pdfium.dll" "C:/Coding/Scanner troubleshoot/build/Debug/pdfium.dll"
 if %errorlevel% neq 0 goto :cmEnd
+"C:\Program Files\CMake\bin\cmake.exe" -E copy_if_different "C:/Coding/Scanner troubleshoot/scripts/paddle_ocr_worker.py" "C:/Coding/Scanner troubleshoot/build/Debug/paddle_ocr_worker.py"
+if %errorlevel% neq 0 goto :cmEnd
 :cmEnd
 endlocal &amp; call :cmErrorLevel %errorlevel% &amp; goto :cmDone
 :cmErrorLevel
@@ -130,7 +132,7 @@ exit /b %1
 if %errorlevel% neq 0 goto :VCEnd</Command>
     </PostBuildEvent>
     <Link>
-      <AdditionalDependencies>comctl32.lib;shlwapi.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;bcrypt.lib;winhttp.lib;winsqlite3.lib;windowsapp.lib;C:\Coding\Scanner troubleshoot\third_party\pdfium\lib\pdfium.dll.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;comdlg32.lib;advapi32.lib</AdditionalDependencies>
+      <AdditionalDependencies>comctl32.lib;shlwapi.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;bcrypt.lib;winhttp.lib;winsqlite3.lib;windowsapp.lib;windowscodecs.lib;ws2_32.lib;iphlpapi.lib;C:\Coding\Scanner troubleshoot\third_party\pdfium\lib\pdfium.dll.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;comdlg32.lib;advapi32.lib</AdditionalDependencies>
       <AdditionalLibraryDirectories>%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalOptions>%(AdditionalOptions) /machine:x64</AdditionalOptions>
       <GenerateDebugInformation>true</GenerateDebugInformation>
@@ -185,6 +187,8 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
       <Command>setlocal
 "C:\Program Files\CMake\bin\cmake.exe" -E copy_if_different "C:/Coding/Scanner troubleshoot/third_party/pdfium/bin/pdfium.dll" "C:/Coding/Scanner troubleshoot/build/Release/pdfium.dll"
 if %errorlevel% neq 0 goto :cmEnd
+"C:\Program Files\CMake\bin\cmake.exe" -E copy_if_different "C:/Coding/Scanner troubleshoot/scripts/paddle_ocr_worker.py" "C:/Coding/Scanner troubleshoot/build/Release/paddle_ocr_worker.py"
+if %errorlevel% neq 0 goto :cmEnd
 :cmEnd
 endlocal &amp; call :cmErrorLevel %errorlevel% &amp; goto :cmDone
 :cmErrorLevel
@@ -193,7 +197,7 @@ exit /b %1
 if %errorlevel% neq 0 goto :VCEnd</Command>
     </PostBuildEvent>
     <Link>
-      <AdditionalDependencies>comctl32.lib;shlwapi.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;bcrypt.lib;winhttp.lib;winsqlite3.lib;windowsapp.lib;C:\Coding\Scanner troubleshoot\third_party\pdfium\lib\pdfium.dll.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;comdlg32.lib;advapi32.lib</AdditionalDependencies>
+      <AdditionalDependencies>comctl32.lib;shlwapi.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;bcrypt.lib;winhttp.lib;winsqlite3.lib;windowsapp.lib;windowscodecs.lib;ws2_32.lib;iphlpapi.lib;C:\Coding\Scanner troubleshoot\third_party\pdfium\lib\pdfium.dll.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;comdlg32.lib;advapi32.lib</AdditionalDependencies>
       <AdditionalLibraryDirectories>%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalOptions>%(AdditionalOptions) /machine:x64</AdditionalOptions>
       <GenerateDebugInformation>false</GenerateDebugInformation>
@@ -248,6 +252,8 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
       <Command>setlocal
 "C:\Program Files\CMake\bin\cmake.exe" -E copy_if_different "C:/Coding/Scanner troubleshoot/third_party/pdfium/bin/pdfium.dll" "C:/Coding/Scanner troubleshoot/build/MinSizeRel/pdfium.dll"
 if %errorlevel% neq 0 goto :cmEnd
+"C:\Program Files\CMake\bin\cmake.exe" -E copy_if_different "C:/Coding/Scanner troubleshoot/scripts/paddle_ocr_worker.py" "C:/Coding/Scanner troubleshoot/build/MinSizeRel/paddle_ocr_worker.py"
+if %errorlevel% neq 0 goto :cmEnd
 :cmEnd
 endlocal &amp; call :cmErrorLevel %errorlevel% &amp; goto :cmDone
 :cmErrorLevel
@@ -256,7 +262,7 @@ exit /b %1
 if %errorlevel% neq 0 goto :VCEnd</Command>
     </PostBuildEvent>
     <Link>
-      <AdditionalDependencies>comctl32.lib;shlwapi.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;bcrypt.lib;winhttp.lib;winsqlite3.lib;windowsapp.lib;C:\Coding\Scanner troubleshoot\third_party\pdfium\lib\pdfium.dll.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;comdlg32.lib;advapi32.lib</AdditionalDependencies>
+      <AdditionalDependencies>comctl32.lib;shlwapi.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;bcrypt.lib;winhttp.lib;winsqlite3.lib;windowsapp.lib;windowscodecs.lib;ws2_32.lib;iphlpapi.lib;C:\Coding\Scanner troubleshoot\third_party\pdfium\lib\pdfium.dll.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;comdlg32.lib;advapi32.lib</AdditionalDependencies>
       <AdditionalLibraryDirectories>%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalOptions>%(AdditionalOptions) /machine:x64</AdditionalOptions>
       <GenerateDebugInformation>false</GenerateDebugInformation>
@@ -310,6 +316,8 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
       <Command>setlocal
 "C:\Program Files\CMake\bin\cmake.exe" -E copy_if_different "C:/Coding/Scanner troubleshoot/third_party/pdfium/bin/pdfium.dll" "C:/Coding/Scanner troubleshoot/build/RelWithDebInfo/pdfium.dll"
 if %errorlevel% neq 0 goto :cmEnd
+"C:\Program Files\CMake\bin\cmake.exe" -E copy_if_different "C:/Coding/Scanner troubleshoot/scripts/paddle_ocr_worker.py" "C:/Coding/Scanner troubleshoot/build/RelWithDebInfo/paddle_ocr_worker.py"
+if %errorlevel% neq 0 goto :cmEnd
 :cmEnd
 endlocal &amp; call :cmErrorLevel %errorlevel% &amp; goto :cmDone
 :cmErrorLevel
@@ -318,7 +326,7 @@ exit /b %1
 if %errorlevel% neq 0 goto :VCEnd</Command>
     </PostBuildEvent>
     <Link>
-      <AdditionalDependencies>comctl32.lib;shlwapi.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;bcrypt.lib;winhttp.lib;winsqlite3.lib;windowsapp.lib;C:\Coding\Scanner troubleshoot\third_party\pdfium\lib\pdfium.dll.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;comdlg32.lib;advapi32.lib</AdditionalDependencies>
+      <AdditionalDependencies>comctl32.lib;shlwapi.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;bcrypt.lib;winhttp.lib;winsqlite3.lib;windowsapp.lib;windowscodecs.lib;ws2_32.lib;iphlpapi.lib;C:\Coding\Scanner troubleshoot\third_party\pdfium\lib\pdfium.dll.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;comdlg32.lib;advapi32.lib</AdditionalDependencies>
       <AdditionalLibraryDirectories>%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalOptions>%(AdditionalOptions) /machine:x64</AdditionalOptions>
       <GenerateDebugInformation>true</GenerateDebugInformation>
@@ -396,6 +404,10 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
     <ClCompile Include="C:\Coding\Scanner troubleshoot\src\text_utils.cpp" />
     <ClCompile Include="C:\Coding\Scanner troubleshoot\src\database.cpp" />
     <ClCompile Include="C:\Coding\Scanner troubleshoot\src\pdf_ocr.cpp" />
+    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\pdf_enhance.cpp" />
+    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\pdf_tools.cpp" />
+    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\mobile_scanner.cpp" />
+    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\pdf_tools_dialog.cpp" />
     <ClCompile Include="C:\Coding\Scanner troubleshoot\src\doc_parser.cpp" />
     <ClCompile Include="C:\Coding\Scanner troubleshoot\src\ai_extractor.cpp" />
     <ClCompile Include="C:\Coding\Scanner troubleshoot\src\indexer.cpp" />
