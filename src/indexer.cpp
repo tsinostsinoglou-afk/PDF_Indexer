@@ -4,10 +4,12 @@
 #include "pdf_ocr.h"
 #include "text_utils.h"
 
+#include <windows.h>
 #include <winrt/base.h>
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <unordered_set>
 #include <vector>
@@ -18,10 +20,31 @@ namespace fs = std::filesystem;
 
 namespace {
 
-bool is_pdf_extension(const fs::path& p) {
-    std::wstring ext = p.extension().wstring();
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-    return ext == L".pdf";
+bool is_pdf_name_wide(const wchar_t* name) {
+    if (!name) return false;
+    size_t len = wcslen(name);
+    if (len < 5) return false;
+    return _wcsicmp(name + len - 4, L".pdf") == 0;
+}
+
+bool win32_dir_exists(const std::wstring& dir) {
+    std::wstring lp = to_win32_long_path(dir);
+    DWORD attr = GetFileAttributesW(lp.c_str());
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+}
+
+bool win32_file_exists(const std::wstring& path) {
+    std::wstring lp = to_win32_long_path(path);
+    DWORD attr = GetFileAttributesW(lp.c_str());
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+std::wstring join_win32_path(const std::wstring& base, const wchar_t* child) {
+    if (base.empty()) return child ? std::wstring(child) : std::wstring();
+    std::wstring out = base;
+    if (out.back() != L'\\' && out.back() != L'/') out.push_back(L'\\');
+    if (child) out.append(child);
+    return out;
 }
 
 bool engine_needs_upgrade(const std::string& existing_engine, OcrEngine target_engine) {
@@ -29,6 +52,12 @@ bool engine_needs_upgrade(const std::string& existing_engine, OcrEngine target_e
     if (existing_engine == "pdfium:text") return false;
     if (target_engine == OcrEngine::PaddleOCR) {
         return existing_engine.find("paddleocr") == std::string::npos;
+    }
+    if (target_engine == OcrEngine::WindowsOcr) {
+        return existing_engine.find("winocr") == std::string::npos;
+    }
+    if (target_engine == OcrEngine::HybridBest) {
+        return existing_engine.find("hybrid") == std::string::npos;
     }
     return existing_engine.find("tesseract") == std::string::npos;
 }
@@ -114,7 +143,7 @@ void FolderIndexer::process_one_pdf(
             return;
         }
         if (auto by_hash = db->find_by_hash(hash_hex)) {
-            if (!fs::exists(fs::path(utf8_to_wide(by_hash->file_path)))) {
+            if (!win32_file_exists(utf8_to_wide(by_hash->file_path))) {
                 db->update_file_path(by_hash->id, utf8_path, utf8_name, mtime);
                 prog.skipped++;
                 prog.status_message = "Updated moved file path: " + utf8_name;
@@ -271,52 +300,80 @@ bool FolderIndexer::start_folder_scan(
         std::unordered_set<std::wstring> seen_lower;
         int valid_folders = 0;
 
-        auto add_pdf_if_unique = [&](const fs::path& file_p) {
-            std::wstring w = file_p.lexically_normal().wstring();
-            std::wstring key = w;
+        auto add_pdf_if_unique = [&](const std::wstring& full_path) {
+            std::wstring key = full_path;
             std::transform(key.begin(), key.end(), key.begin(), ::towlower);
             if (seen_lower.insert(key).second) {
-                pdf_files.push_back(std::move(w));
+                pdf_files.push_back(full_path);
             }
         };
 
-        try {
-            auto opts = fs::directory_options::skip_permission_denied;
-            for (const auto& folder_utf8 : folders) {
-                if (cancel_.load()) break;
-                if (trim(folder_utf8).empty()) continue;
+        // Native Win32 FindFirstFileExW recursive walker:
+        // - Full UNC / SMB network path support (\\server\share\...) + long paths (>260 chars via \\?\UNC\)
+        // - Skips Windows reparse points / broken junctions (e.g. My Music / My Pictures / My Videos in My Documents)
+        // - Never aborts the scan if a single subfolder is inaccessible or disappears
+        auto walk_folder_win32 = [&](const std::wstring& root_dir, bool recursive) {
+            std::deque<std::wstring> dir_queue;
+            std::wstring clean_root = root_dir;
+            for (wchar_t& c : clean_root) if (c == L'/') c = L'\\';
+            while (clean_root.size() > 3 && clean_root.back() == L'\\') clean_root.pop_back();
+            dir_queue.push_back(clean_root);
 
-                fs::path root(utf8_to_wide(folder_utf8));
-                if (!fs::exists(root) || !fs::is_directory(root)) {
-                    prog.errors++;
-                    continue;
-                }
-                ++valid_folders;
+            while (!dir_queue.empty() && !cancel_.load()) {
+                std::wstring cur_dir = std::move(dir_queue.front());
+                dir_queue.pop_front();
 
-                if (settings.include_subfolders) {
-                    for (const auto& entry : fs::recursive_directory_iterator(root, opts)) {
-                        if (cancel_.load()) break;
-                        if (entry.is_regular_file() && is_pdf_extension(entry.path())) {
-                            add_pdf_if_unique(entry.path());
-                        }
-                    }
-                } else {
-                    for (const auto& entry : fs::directory_iterator(root, opts)) {
-                        if (cancel_.load()) break;
-                        if (entry.is_regular_file() && is_pdf_extension(entry.path())) {
-                            add_pdf_if_unique(entry.path());
-                        }
-                    }
+                std::wstring search_pat = to_win32_long_path(cur_dir);
+                if (!search_pat.empty() && search_pat.back() != L'\\') search_pat.push_back(L'\\');
+                search_pat.push_back(L'*');
+
+                WIN32_FIND_DATAW fd{};
+                HANDLE hFind = FindFirstFileExW(
+                    search_pat.c_str(),
+                    FindExInfoBasic,
+                    &fd,
+                    FindExSearchNameMatch,
+                    nullptr,
+                    FIND_FIRST_EX_LARGE_FETCH);
+                if (hFind == INVALID_HANDLE_VALUE) {
+                    // Fallback without LARGE_FETCH for older SMB/NAS devices that don't support it
+                    hFind = FindFirstFileW(search_pat.c_str(), &fd);
+                    if (hFind == INVALID_HANDLE_VALUE) continue;
                 }
+
+                do {
+                    if (cancel_.load()) break;
+                    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+
+                    bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    bool is_reparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+                    if (is_dir) {
+                        // Skip junctions / symlinks / broken reparse points (prevents loops & UNC errors)
+                        if (recursive && !is_reparse) {
+                            dir_queue.push_back(join_win32_path(cur_dir, fd.cFileName));
+                        }
+                    } else if (is_pdf_name_wide(fd.cFileName)) {
+                        add_pdf_if_unique(join_win32_path(cur_dir, fd.cFileName));
+                    }
+                } while (FindNextFileW(hFind, &fd));
+
+                FindClose(hFind);
             }
-        } catch (const std::exception& ex) {
-            prog.errors++;
-            prog.status_message = std::string("Scan error: ") + ex.what();
-            prog.finished = true;
-            running_.store(false);
-            if (on_progress) on_progress(prog);
-            winrt::uninit_apartment();
-            return;
+        };
+
+        for (const auto& folder_utf8 : folders) {
+            if (cancel_.load()) break;
+            std::string trimmed = trim(folder_utf8);
+            if (trimmed.empty()) continue;
+
+            std::wstring wroot = utf8_to_wide(trimmed);
+            if (!win32_dir_exists(wroot)) {
+                prog.errors++;
+                continue;
+            }
+            ++valid_folders;
+            walk_folder_win32(wroot, settings.include_subfolders);
         }
 
         if (valid_folders == 0) {

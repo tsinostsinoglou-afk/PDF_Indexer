@@ -2,13 +2,13 @@
 <Project>
   <ProjectOutputs>
     <ProjectOutput>
-      <FullPath>C:\Coding\Scanner troubleshoot\build\x64\Release\ZERO_CHECK</FullPath>
+      <FullPath>C:\Coding\PDF_Indexer\build\x64\Release\ZERO_CHECK</FullPath>
     </ProjectOutput>
     <ProjectOutput>
-      <FullPath>C:\Coding\Scanner troubleshoot\build\Release\DocVault.exe</FullPath>
+      <FullPath>C:\Coding\PDF_Indexer\build\Release\DocVault.exe</FullPath>
     </ProjectOutput>
     <ProjectOutput>
-      <FullPath>C:\Coding\Scanner troubleshoot\build\x64\Release\ALL_BUILD</FullPath>
+      <FullPath>C:\Coding\PDF_Indexer\build\x64\Release\ALL_BUILD</FullPath>
     </ProjectOutput>
   </ProjectOutputs>
   <ContentFiles />

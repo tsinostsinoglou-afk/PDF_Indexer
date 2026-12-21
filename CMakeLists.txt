@@ -12,6 +12,7 @@ add_executable(DocVault WIN32
     src/pdf_ocr.cpp
     src/pdf_enhance.cpp
     src/pdf_tools.cpp
+    src/pdf_text_editor.cpp
     src/mobile_scanner.cpp
     src/pdf_tools_dialog.cpp
     src/doc_parser.cpp
@@ -51,6 +52,7 @@ endif()
 
 target_link_libraries(DocVault PRIVATE
     comctl32
+    gdi32
     shlwapi
     shell32
     ole32

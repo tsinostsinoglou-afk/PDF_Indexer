@@ -1092,4 +1092,40 @@ bool Database::clear_saved_paths() {
     return ok;
 }
 
+bool Database::clear_all_documents() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return false;
+
+    std::string dummy;
+    exec_sql_unlocked("BEGIN IMMEDIATE;", dummy);
+
+    bool ok1 = exec_sql_unlocked("DELETE FROM documents_fts;", dummy);
+    bool ok2 = exec_sql_unlocked("DELETE FROM pages_fts;", dummy);
+    bool ok3 = exec_sql_unlocked("DELETE FROM document_pages;", dummy);
+    bool ok4 = exec_sql_unlocked("DELETE FROM documents;", dummy);
+
+    bool ok = ok1 && ok2 && ok3 && ok4;
+    exec_sql_unlocked(ok ? "COMMIT;" : "ROLLBACK;", dummy);
+    return ok;
+}
+
+std::vector<PageText> Database::get_document_pages(int64_t doc_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<PageText> pages;
+    if (!db_) return pages;
+
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT page_num, raw_text FROM document_pages WHERE doc_id = ?1 ORDER BY page_num ASC;", -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, doc_id);
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            PageText p;
+            p.page_num = sqlite3_column_int(st, 0);
+            p.raw_text = col_text(st, 1);
+            pages.push_back(std::move(p));
+        }
+        sqlite3_finalize(st);
+    }
+    return pages;
+}
+
 } // namespace docvault

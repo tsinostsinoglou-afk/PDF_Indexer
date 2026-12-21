@@ -32,9 +32,15 @@ private:
     void on_stop_scan();
     void on_open_settings();
     void on_open_pdf_tools();
+    void on_edit_pdf_menu(HWND anchor_btn);
+    void on_edit_pdf_text();
+    void on_quick_rotate_page(int delta_deg_cw);
+    void on_quick_delete_page();
     void on_open_instructions();
     void on_run_search();
     void on_clear_filters();
+    void on_clear_document_list();
+    void on_undo();
     void on_selection_changed();
     void on_save_metadata();
     void on_rename_inline();
@@ -49,6 +55,12 @@ private:
     void on_column_click(int col_idx);
     void on_listview_context_menu(POINT screen_pt);
     void on_index_progress(const IndexProgress& prog);
+
+    void on_toggle_preview_mode();
+    void on_preview_step_page(int delta);
+    void render_current_pdf_preview();
+    void clear_pdf_preview();
+    static LRESULT CALLBACK preview_canvas_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     void populate_saved_paths_ui();
     void populate_listview();
@@ -87,6 +99,7 @@ private:
     HWND lbl_to_ = nullptr;
     HWND dtp_to_ = nullptr;
     HWND btn_clear_ = nullptr;
+    HWND btn_clear_list_ = nullptr;
 
     // Main split: ListView (left) + Detail Panel (right)
     HWND lv_results_ = nullptr;
@@ -111,14 +124,65 @@ private:
     HWND edt_det_notes_ = nullptr;
     HWND btn_save_meta_ = nullptr;
     HWND btn_open_pdf_ = nullptr;
+    HWND btn_edit_pdf_ = nullptr;
     HWND btn_show_folder_ = nullptr;
     HWND btn_reocr_ = nullptr;
+
+    // Visual PDF Preview + OCR Text Toggle Bar & Pane
+    HWND btn_toggle_view_ = nullptr;
+    HWND btn_prev_page_ = nullptr;
+    HWND lbl_preview_page_ = nullptr;
+    HWND btn_next_page_ = nullptr;
+    HWND preview_canvas_ = nullptr;
     HWND lbl_det_ocr_ = nullptr;
     HWND edt_det_ocr_ = nullptr;
+
+    // Live PDF Preview state
+    bool show_pdf_preview_ = true;
+    int preview_page_idx_ = 0;
+    int preview_page_count_ = 0;
+    std::wstring preview_loaded_path_;
+    HBITMAP preview_hbmp_ = nullptr;
+    int preview_bmp_w_ = 0;
+    int preview_bmp_h_ = 0;
+    double preview_zoom_ = 1.0;
+    double preview_pan_x_ = 0.0;
+    double preview_pan_y_ = 0.0;
+    bool preview_panning_ = false;
+    POINT preview_pan_start_{};
+    double preview_pan_orig_x_ = 0.0;
+    double preview_pan_orig_y_ = 0.0;
 
     // Bottom progress + status bar
     HWND progress_bar_ = nullptr;
     HWND status_bar_ = nullptr;
+
+    // Unified Ctrl+Z Undo stack for MainWindow actions (file edits, rename, metadata, delete, clear list/paths)
+    enum class UndoKind {
+        FileBytes = 0,
+        RenameFile,
+        MetadataEdit,
+        DeleteDocument,
+        ClearPaths,
+        ClearList
+    };
+    struct UndoEntry {
+        UndoKind kind = UndoKind::MetadataEdit;
+        std::string description;
+        std::wstring file_path;
+        std::vector<uint8_t> old_file_bytes;
+        int64_t doc_id = 0;
+        std::string old_path;
+        std::string old_name;
+        std::string new_path;
+        std::string new_name;
+        DocumentRecord old_doc;
+        std::vector<PageText> old_pages;
+        std::vector<std::string> old_saved_paths;
+        std::vector<std::pair<DocumentRecord, std::vector<PageText>>> old_all_docs;
+    };
+    void push_undo(UndoEntry entry);
+    std::vector<UndoEntry> undo_stack_;
 
     Database db_;
     FolderIndexer indexer_;

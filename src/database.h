@@ -26,6 +26,7 @@ public:
     std::optional<DocumentRecord> find_by_path(const std::string& file_path);
     std::optional<DocumentRecord> find_by_hash(const std::string& file_hash);
     std::optional<DocumentRecord> find_by_id(int64_t id);
+    std::vector<PageText> get_document_pages(int64_t doc_id);
 
     // Update file path when an already-indexed PDF is moved/renamed (same SHA-256)
     bool update_file_path(int64_t doc_id, const std::string& new_path, const std::string& new_name, int64_t mtime);
@@ -36,8 +37,9 @@ public:
     // Save manual metadata edits from the UI and refresh FTS5 entry
     bool update_metadata(const DocumentRecord& doc, std::string& out_error);
 
-    // Delete a document from index
+    // Delete a document from index, or clear the entire indexed document list permanently
     bool delete_document(int64_t doc_id);
+    bool clear_all_documents();
 
     // Fast FTS5 + date range + document type search
     std::vector<DocumentRecord> search(const SearchFilter& filter);

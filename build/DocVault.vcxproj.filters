@@ -1,55 +1,58 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
-    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\main.cpp">
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\main.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\text_utils.cpp">
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\text_utils.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\database.cpp">
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\database.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\pdf_ocr.cpp">
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\pdf_ocr.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\pdf_enhance.cpp">
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\pdf_enhance.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\pdf_tools.cpp">
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\pdf_tools.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\mobile_scanner.cpp">
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\pdf_text_editor.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\pdf_tools_dialog.cpp">
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\mobile_scanner.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\doc_parser.cpp">
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\pdf_tools_dialog.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\ai_extractor.cpp">
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\doc_parser.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\indexer.cpp">
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\ai_extractor.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\settings_dialog.cpp">
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\indexer.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\help_dialog.cpp">
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\settings_dialog.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Coding\Scanner troubleshoot\src\main_window.cpp">
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\help_dialog.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\Coding\PDF_Indexer\src\main_window.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <CustomBuild Include="C:\Coding\Scanner troubleshoot\CMakeLists.txt" />
+    <CustomBuild Include="C:\Coding\PDF_Indexer\CMakeLists.txt" />
   </ItemGroup>
   <ItemGroup>
     <Filter Include="Source Files">
-      <UniqueIdentifier>{1415D0F7-73AF-3194-8443-D4D6ECDCE2CA}</UniqueIdentifier>
+      <UniqueIdentifier>{845BC5EA-EB52-3049-90FA-967B8C8118D6}</UniqueIdentifier>
     </Filter>
   </ItemGroup>
 </Project>

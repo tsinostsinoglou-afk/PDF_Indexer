@@ -8,10 +8,13 @@
 #include <objidl.h>
 #include <wincodec.h>
 
+#include <fpdf_annot.h>
 #include <fpdf_edit.h>
+#include <fpdf_flatten.h>
 #include <fpdf_ppo.h>
 #include <fpdf_save.h>
 #include <fpdf_text.h>
+#include <fpdf_transformpage.h>
 #include <fpdfview.h>
 
 #include <algorithm>
@@ -70,7 +73,8 @@ bool write_file_atomic(const std::wstring& path, const void* data, size_t len, s
         fs::create_directories(target.parent_path(), ec);
     }
 
-    std::wstring tmp = path + L".dvtmp";
+    std::wstring lp = to_win32_long_path(path);
+    std::wstring tmp = lp + L".dvtmp";
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         out_error = "Could not create output file: " + wide_to_utf8(path);
@@ -95,7 +99,7 @@ bool write_file_atomic(const std::wstring& path, const void* data, size_t len, s
         out_error = "Failed writing output bytes.";
         return false;
     }
-    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!MoveFileExW(tmp.c_str(), lp.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp.c_str());
         out_error = "Failed saving output file (close the PDF if it is open in another viewer).";
         return false;
@@ -593,7 +597,8 @@ bool encrypt_pdf14_buffer_rc4_128(
     const std::string& user_pwd,
     const std::string& owner_pwd,
     std::vector<uint8_t>& out_pdf,
-    std::string& out_error) {
+    std::string& out_error,
+    int32_t P_val = -4) {
 
     std::string src(reinterpret_cast<const char*>(plain_pdf.data()), plain_pdf.size());
 
@@ -647,8 +652,7 @@ bool encrypt_pdf14_buffer_rc4_128(
         rc4_transform(tk, 16, O_val, O_val, 32);
     }
 
-    // Step 2: Compute 16-byte File Encryption Key (Algorithm 2, R=3, P = -4 = 0xFFFFFFFC)
-    const int32_t P_val = -4;
+    // Step 2: Compute 16-byte File Encryption Key (Algorithm 2, R=3)
     std::vector<uint8_t> key_in;
     key_in.insert(key_in.end(), user_pad, user_pad + 32);
     key_in.insert(key_in.end(), O_val, O_val + 32);
@@ -925,6 +929,7 @@ bool encrypt_pdf14_buffer_rc4_128(
 
 // =============================================================================
 // 1. Make Searchable PDF (embeds invisible Unicode Greek+English OCR text layer)
+//    Supports all 4 OCR engines: Tesseract TSV, PaddleOCR, Windows OCR, Hybrid
 // =============================================================================
 bool make_searchable_pdf(
     const std::wstring& in_pdf,
@@ -932,9 +937,21 @@ bool make_searchable_pdf(
     const AppSettings& settings,
     const std::atomic<bool>& cancel_flag,
     int& out_pages_ocrd,
-    std::string& out_error) {
+    std::string& out_error,
+    const SearchablePdfOptions* opts) {
 
     out_pages_ocrd = 0;
+    SearchablePdfOptions eff;
+    if (opts) {
+        eff = *opts;
+    } else {
+        eff.engine = settings.ocr_engine;
+        eff.dpi = (std::max)(settings.render_dpi, 260);
+        eff.binarize = (eff.engine == OcrEngine::Tesseract);
+        eff.force_reocr = false;
+    }
+    eff.dpi = (std::clamp)(eff.dpi, 144, 384);
+
     std::vector<uint8_t> pdf_bytes;
     if (!read_file_bytes(in_pdf, pdf_bytes) || pdf_bytes.empty()) {
         out_error = "Could not read input PDF.";
@@ -985,17 +1002,19 @@ bool make_searchable_pdf(
         RenderedPageBgr img;
         {
             std::lock_guard<std::mutex> lk(pdfium_global_mutex());
-            FPDF_PAGE pg = FPDF_LoadPage(doc, i);
-            if (pg) {
-                FPDF_TEXTPAGE tp = FPDFText_LoadPage(pg);
-                if (tp) {
-                    has_text = (FPDFText_CountChars(tp) >= 25);
-                    FPDFText_ClosePage(tp);
+            if (!eff.force_reocr) {
+                FPDF_PAGE pg = FPDF_LoadPage(doc, i);
+                if (pg) {
+                    FPDF_TEXTPAGE tp = FPDFText_LoadPage(pg);
+                    if (tp) {
+                        has_text = (FPDFText_CountChars(tp) >= 25);
+                        FPDFText_ClosePage(tp);
+                    }
+                    FPDF_ClosePage(pg);
                 }
-                FPDF_ClosePage(pg);
             }
             if (!has_text) {
-                render_page_bgr_locked(doc, i, settings.render_dpi, 3000, img);
+                render_page_bgr_locked(doc, i, eff.dpi, 3600, img);
             }
         }
         if (has_text || img.pixels.empty()) continue;
@@ -1003,13 +1022,13 @@ bool make_searchable_pdf(
         RenderedPageBgr ocr_img = img;
         InverseTransform2D ocr_inv;
         bool ocr_deskewed = false;
-        if (settings.ocr_preprocess_scans) {
+        if (settings.ocr_preprocess_scans || eff.binarize) {
             ImageBgr src_b{ img.width, img.height, img.stride, img.pixels };
             ImageBgr proc_b;
             OcrPreprocessOptions popts;
-            popts.deskew = true;
+            popts.deskew = settings.ocr_preprocess_scans;
             popts.denoise = false;
-            popts.binarize = false;
+            popts.binarize = eff.binarize;
             if (preprocess_ocr_bgr(src_b, popts, proc_b, ocr_inv, ocr_deskewed) && ocr_deskewed) {
                 ocr_img.width = proc_b.width;
                 ocr_img.height = proc_b.height;
@@ -1023,8 +1042,11 @@ bool make_searchable_pdf(
 
         std::vector<OcrTextBox> boxes;
         int rot_deg = 0;
+        std::string eng_lbl;
         std::string ocr_err;
-        bool ocr_ok = paddle_ocr_image_boxes(settings, bmp_path, false, cancel_flag, boxes, rot_deg, ocr_err);
+        bool ocr_ok = ocr_image_boxes_with_engine(
+            eff.engine, settings, bmp_path, ocr_img.width, ocr_img.height,
+            false, cancel_flag, boxes, rot_deg, eng_lbl, ocr_err);
         DeleteFileW(bmp_path.c_str());
 
         if (ocr_ok && ocr_deskewed) {
@@ -1049,9 +1071,9 @@ bool make_searchable_pdf(
                 std::wstring wtxt = utf8_to_wide(b.text);
                 if (wtxt.empty()) continue;
 
-                double box_w_pt = (std::max)(0.005, b.x2 - b.x1) * img.page_w_pt;
+                double box_w_pt = (std::max)(0.004, b.x2 - b.x1) * img.page_w_pt;
                 double box_h_pt = (std::max)(0.004, b.y2 - b.y1) * img.page_h_pt;
-                float font_size = static_cast<float>((std::clamp)(box_h_pt * 0.85, 5.0, 72.0));
+                float font_size = static_cast<float>((std::clamp)(box_h_pt * 0.88, 5.0, 72.0));
 
                 FPDF_PAGEOBJECT tobj = FPDFPageObj_CreateTextObj(doc, cid_font, font_size);
                 if (!tobj) continue;
@@ -1059,11 +1081,11 @@ bool make_searchable_pdf(
                 FPDFText_SetText(tobj, reinterpret_cast<FPDF_WIDESTRING>(wtxt.c_str()));
                 FPDFTextObj_SetTextRenderMode(tobj, FPDF_TEXTRENDERMODE_INVISIBLE);
 
-                // Stretch horizontally to match the OCR bounding box width closely
+                // Stretch horizontally to match the exact word bounding box width tightly
                 float l = 0, bt = 0, r = 0, t = 0;
                 double sx = 1.0;
-                if (FPDFPageObj_GetBounds(tobj, &l, &bt, &r, &t) && (r - l) > 1.0f) {
-                    sx = (std::clamp)(box_w_pt / static_cast<double>(r - l), 0.35, 3.0);
+                if (FPDFPageObj_GetBounds(tobj, &l, &bt, &r, &t) && (r - l) > 0.5f) {
+                    sx = (std::clamp)(box_w_pt / static_cast<double>(r - l), 0.30, 3.0);
                 }
 
                 double pdf_x = b.x1 * img.page_w_pt;
@@ -1617,9 +1639,25 @@ bool split_pdf_by_ranges(
 
     std::vector<std::vector<int>> groups;
     std::string cleaned = trim(spec);
+    std::string low_clean = cleaned;
+    for (char& c : low_clean) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
     if (cleaned.empty()) {
         for (int i = 0; i < total; ++i) groups.push_back({ i });
-    } else if (cleaned.rfind("every:", 0) == 0) {
+    } else if (low_clean == "odd") {
+        std::vector<int> g;
+        for (int i = 0; i < total; i += 2) g.push_back(i);
+        if (!g.empty()) groups.push_back(std::move(g));
+    } else if (low_clean == "even") {
+        std::vector<int> g;
+        for (int i = 1; i < total; i += 2) g.push_back(i);
+        if (!g.empty()) groups.push_back(std::move(g));
+    } else if (low_clean == "odd+even" || low_clean == "even-odd") {
+        std::vector<int> go, ge;
+        for (int i = 0; i < total; ++i) ((i % 2 == 0) ? go : ge).push_back(i);
+        if (!go.empty()) groups.push_back(std::move(go));
+        if (!ge.empty()) groups.push_back(std::move(ge));
+    } else if (low_clean.rfind("every:", 0) == 0) {
         int step = 1;
         try { step = (std::max)(1, std::stoi(cleaned.substr(6))); } catch (...) { step = 1; }
         for (int i = 0; i < total; i += step) {
@@ -1764,7 +1802,7 @@ bool auto_split_pdf_by_blanks(
 }
 
 // =============================================================================
-// 7. Compress Scanned PDF (Pure Native C++ PDFium + Windows WIC JPEG)
+// 7. Compress PDF (Smart Text-Preserving XObject Recompression OR Aggressive Rasterize)
 // =============================================================================
 bool compress_pdf(
     const std::wstring& in_pdf,
@@ -1773,7 +1811,8 @@ bool compress_pdf(
     bool grayscale,
     int64_t& out_before_bytes,
     int64_t& out_after_bytes,
-    std::string& out_error) {
+    std::string& out_error,
+    bool smart_preserve_text) {
 
     out_before_bytes = 0;
     out_after_bytes = 0;
@@ -1786,8 +1825,9 @@ bool compress_pdf(
 
     int dpi = 150;
     float quality = 0.68f;
-    if (level <= 1) { dpi = 180; quality = 0.82f; }
-    else if (level >= 3) { dpi = 115; quality = 0.50f; }
+    int smart_max_dim = 1650;
+    if (level <= 1) { dpi = 180; quality = 0.82f; smart_max_dim = 2200; }
+    else if (level >= 3) { dpi = 115; quality = 0.50f; smart_max_dim = 1200; }
 
     ensure_pdfium_ready();
     std::lock_guard<std::mutex> lk(pdfium_global_mutex());
@@ -1798,29 +1838,130 @@ bool compress_pdf(
         return false;
     }
     int n = FPDF_GetPageCount(src);
-    FPDF_DOCUMENT dst = FPDF_CreateNewDocument();
-    if (!dst) {
-        FPDF_CloseDocument(src);
-        out_error = "Failed creating compressed PDF.";
-        return false;
-    }
 
-    for (int i = 0; i < n; ++i) {
-        RenderedPageBgr img;
-        if (!render_page_bgr_locked(src, i, dpi, 2400, img)) continue;
-        std::vector<uint8_t> jpeg;
-        if (!encode_bgr_wic(img.pixels.data(), img.width, img.height, img.stride, false, quality, grayscale, jpeg)) {
-            FPDF_CloseDocument(dst);
+    bool ok = false;
+    if (smart_preserve_text) {
+        // Smart Mode (BentoPDF-inspired): recompress ONLY embedded Image XObjects in-place,
+        // preserving 100% of selectable text, vector graphics, links, and OCR text layers!
+        auto extract_bitmap_bgr = [](FPDF_BITMAP bmp, int max_dim, std::vector<uint8_t>& out_bgr, int& out_w, int& out_h) -> bool {
+            int sw = FPDFBitmap_GetWidth(bmp);
+            int sh = FPDFBitmap_GetHeight(bmp);
+            int sstride = FPDFBitmap_GetStride(bmp);
+            int fmt = FPDFBitmap_GetFormat(bmp);
+            const auto* sbuf = static_cast<const uint8_t*>(FPDFBitmap_GetBuffer(bmp));
+            if (!sbuf || sw <= 0 || sh <= 0 || sstride <= 0) return false;
+
+            int dw = sw, dh = sh;
+            if (max_dim > 0 && (std::max)(sw, sh) > max_dim) {
+                double sc = static_cast<double>(max_dim) / static_cast<double>((std::max)(sw, sh));
+                dw = (std::max)(1, static_cast<int>(std::lround(sw * sc)));
+                dh = (std::max)(1, static_cast<int>(std::lround(sh * sc)));
+            }
+            out_w = dw;
+            out_h = dh;
+            out_bgr.resize(static_cast<size_t>(dw) * static_cast<size_t>(dh) * 3);
+
+            for (int y = 0; y < dh; ++y) {
+                int sy = (dh == sh) ? y : (std::min)(sh - 1, static_cast<int>((static_cast<int64_t>(y) * sh) / dh));
+                const uint8_t* srow = sbuf + static_cast<size_t>(sy) * static_cast<size_t>(sstride);
+                uint8_t* drow = out_bgr.data() + static_cast<size_t>(y) * static_cast<size_t>(dw) * 3;
+                for (int x = 0; x < dw; ++x) {
+                    int sx = (dw == sw) ? x : (std::min)(sw - 1, static_cast<int>((static_cast<int64_t>(x) * sw) / dw));
+                    if (fmt == FPDFBitmap_BGRA || fmt == FPDFBitmap_BGRx) {
+                        uint8_t b = srow[sx * 4 + 0];
+                        uint8_t g = srow[sx * 4 + 1];
+                        uint8_t r = srow[sx * 4 + 2];
+                        if (fmt == FPDFBitmap_BGRA) {
+                            uint8_t a = srow[sx * 4 + 3];
+                            b = static_cast<uint8_t>((b * a + 255 * (255 - a)) / 255);
+                            g = static_cast<uint8_t>((g * a + 255 * (255 - a)) / 255);
+                            r = static_cast<uint8_t>((r * a + 255 * (255 - a)) / 255);
+                        }
+                        drow[x * 3 + 0] = b;
+                        drow[x * 3 + 1] = g;
+                        drow[x * 3 + 2] = r;
+                    } else if (fmt == FPDFBitmap_BGR) {
+                        drow[x * 3 + 0] = srow[sx * 3 + 0];
+                        drow[x * 3 + 1] = srow[sx * 3 + 1];
+                        drow[x * 3 + 2] = srow[sx * 3 + 2];
+                    } else if (fmt == FPDFBitmap_Gray) {
+                        uint8_t v = srow[sx];
+                        drow[x * 3 + 0] = v;
+                        drow[x * 3 + 1] = v;
+                        drow[x * 3 + 2] = v;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        for (int i = 0; i < n; ++i) {
+            FPDF_PAGE pg = FPDF_LoadPage(src, i);
+            if (!pg) continue;
+            int obj_count = FPDFPage_CountObjects(pg);
+            bool page_modified = false;
+            for (int k = 0; k < obj_count; ++k) {
+                FPDF_PAGEOBJECT obj = FPDFPage_GetObject(pg, k);
+                if (!obj || FPDFPageObj_GetType(obj) != FPDF_PAGEOBJ_IMAGE) continue;
+
+                unsigned long raw_len = FPDFImageObj_GetImageDataRaw(obj, nullptr, 0);
+                if (raw_len > 0 && raw_len < 8192) continue;
+
+                FPDF_BITMAP bmp = FPDFImageObj_GetBitmap(obj);
+                if (!bmp) continue;
+
+                std::vector<uint8_t> bgr;
+                int bw = 0, bh = 0;
+                bool extracted = extract_bitmap_bgr(bmp, smart_max_dim, bgr, bw, bh);
+                FPDFBitmap_Destroy(bmp);
+                if (!extracted || bw < 32 || bh < 32) continue;
+
+                std::vector<uint8_t> jpeg;
+                if (!encode_bgr_wic(bgr.data(), bw, bh, bw * 3, false, quality, grayscale, jpeg) || jpeg.empty()) {
+                    continue;
+                }
+                if (raw_len == 0 || jpeg.size() < static_cast<size_t>(raw_len * 0.92)) {
+                    PdfMemAccess acc(jpeg.data(), jpeg.size());
+                    if (FPDFImageObj_LoadJpegFileInline(&pg, 1, obj, &acc)) {
+                        page_modified = true;
+                    }
+                }
+            }
+            if (page_modified) {
+                FPDFPage_GenerateContent(pg);
+            }
+            FPDF_ClosePage(pg);
+        }
+
+        ok = save_pdf_doc(src, out_pdf, FPDF_SUBSET_NEW_FONTS | FPDF_NO_INCREMENTAL, 0, out_error);
+        FPDF_CloseDocument(src);
+    } else {
+        FPDF_DOCUMENT dst = FPDF_CreateNewDocument();
+        if (!dst) {
             FPDF_CloseDocument(src);
-            out_error = "WIC JPEG encoding failed on page " + std::to_string(i + 1);
+            out_error = "Failed creating compressed PDF.";
             return false;
         }
-        append_jpeg_page_locked(dst, i, jpeg, img.page_w_pt, img.page_h_pt);
-    }
 
-    bool ok = save_pdf_doc(dst, out_pdf, FPDF_NO_INCREMENTAL, 0, out_error);
-    FPDF_CloseDocument(dst);
-    FPDF_CloseDocument(src);
+        for (int i = 0; i < n; ++i) {
+            RenderedPageBgr img;
+            if (!render_page_bgr_locked(src, i, dpi, 2400, img)) continue;
+            std::vector<uint8_t> jpeg;
+            if (!encode_bgr_wic(img.pixels.data(), img.width, img.height, img.stride, false, quality, grayscale, jpeg)) {
+                FPDF_CloseDocument(dst);
+                FPDF_CloseDocument(src);
+                out_error = "WIC JPEG encoding failed on page " + std::to_string(i + 1);
+                return false;
+            }
+            append_jpeg_page_locked(dst, i, jpeg, img.page_w_pt, img.page_h_pt);
+        }
+
+        ok = save_pdf_doc(dst, out_pdf, FPDF_NO_INCREMENTAL, 0, out_error);
+        FPDF_CloseDocument(dst);
+        FPDF_CloseDocument(src);
+    }
 
     if (ok) {
         std::error_code ec;
@@ -2197,6 +2338,129 @@ bool watermark_pdf(
 }
 
 // =============================================================================
+// 9b-2. Image / Logo / Signature Stamp Watermark (PNG with Alpha / JPG / BMP via WIC)
+// =============================================================================
+bool watermark_pdf_image(
+    const std::wstring& in_pdf,
+    const std::wstring& out_pdf,
+    const std::wstring& image_path,
+    int position_mode,
+    int alpha_0_to_255,
+    int scale_percent,
+    int angle_deg,
+    int target_page_1based,
+    std::string& out_error) {
+
+    std::vector<uint8_t> pdf_bytes;
+    if (!read_file_bytes(in_pdf, pdf_bytes) || pdf_bytes.empty()) {
+        out_error = "Could not read input PDF.";
+        return false;
+    }
+
+    std::vector<uint8_t> bgra;
+    UINT img_w = 0, img_h = 0;
+    {
+        HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        bool need_uninit = SUCCEEDED(co_hr);
+        IWICImagingFactory* factory = nullptr;
+        IWICBitmapDecoder* decoder = nullptr;
+        IWICBitmapFrameDecode* frame = nullptr;
+        IWICFormatConverter* conv = nullptr;
+        auto cleanup = [&]() {
+            if (conv) conv->Release();
+            if (frame) frame->Release();
+            if (decoder) decoder->Release();
+            if (factory) factory->Release();
+            if (need_uninit) CoUninitialize();
+        };
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+            FAILED(factory->CreateDecoderFromFilename(image_path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder)) ||
+            FAILED(decoder->GetFrame(0, &frame)) ||
+            FAILED(factory->CreateFormatConverter(&conv)) ||
+            FAILED(conv->Initialize(frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)) ||
+            FAILED(conv->GetSize(&img_w, &img_h)) || img_w == 0 || img_h == 0) {
+            cleanup();
+            out_error = "Could not decode watermark/stamp image (PNG/JPG/BMP supported).";
+            return false;
+        }
+        UINT stride = img_w * 4;
+        bgra.resize(static_cast<size_t>(stride) * static_cast<size_t>(img_h));
+        if (FAILED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(bgra.size()), bgra.data()))) {
+            cleanup();
+            out_error = "Failed reading watermark image pixels.";
+            return false;
+        }
+        cleanup();
+    }
+
+    int alpha_clamped = (std::clamp)(alpha_0_to_255, 10, 255);
+    if (alpha_clamped < 255) {
+        for (size_t i = 0; i + 3 < bgra.size(); i += 4) {
+            bgra[i + 3] = static_cast<uint8_t>((static_cast<int>(bgra[i + 3]) * alpha_clamped) / 255);
+        }
+    }
+
+    double sc_pct = static_cast<double>((std::clamp)(scale_percent, 5, 95)) / 100.0;
+    double rad = static_cast<double>(angle_deg) * 3.14159265358979323846 / 180.0;
+    double cs = std::cos(rad);
+    double sn = std::sin(rad);
+
+    ensure_pdfium_ready();
+    std::lock_guard<std::mutex> lk(pdfium_global_mutex());
+
+    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdf_bytes.data(), static_cast<int>(pdf_bytes.size()), nullptr);
+    if (!doc) {
+        out_error = "PDFium could not open input PDF.";
+        return false;
+    }
+
+    int n = FPDF_GetPageCount(doc);
+    for (int i = 0; i < n; ++i) {
+        if (target_page_1based > 0 && (i + 1) != target_page_1based) continue;
+        FPDF_PAGE pg = FPDF_LoadPage(doc, i);
+        if (!pg) continue;
+        double pw = FPDF_GetPageWidth(pg);
+        double ph = FPDF_GetPageHeight(pg);
+
+        FPDF_BITMAP bmp = FPDFBitmap_CreateEx(static_cast<int>(img_w), static_cast<int>(img_h),
+                                              FPDFBitmap_BGRA, bgra.data(), static_cast<int>(img_w * 4));
+        FPDF_PAGEOBJECT iobj = FPDFPageObj_NewImageObj(doc);
+        if (bmp && iobj && FPDFImageObj_SetBitmap(&pg, 1, iobj, bmp)) {
+            double draw_w = pw * sc_pct;
+            double draw_h = draw_w * (static_cast<double>(img_h) / static_cast<double>(img_w));
+            if (draw_h > ph * 0.85) {
+                double shrink = (ph * 0.85) / draw_h;
+                draw_w *= shrink;
+                draw_h *= shrink;
+            }
+            double cx = pw * 0.5;
+            double cy = ph * 0.5;
+            const double margin = 28.0;
+            if (position_mode == 1) { cx = pw - margin - draw_w * 0.5; cy = margin + draw_h * 0.5; }
+            else if (position_mode == 2) { cx = margin + draw_w * 0.5; cy = margin + draw_h * 0.5; }
+            else if (position_mode == 3) { cx = pw - margin - draw_w * 0.5; cy = ph - margin - draw_h * 0.5; }
+            else if (position_mode == 4) { cx = margin + draw_w * 0.5; cy = ph - margin - draw_h * 0.5; }
+
+            double a = draw_w * cs;
+            double b = draw_w * sn;
+            double c = -draw_h * sn;
+            double d = draw_h * cs;
+            double e = cx - 0.5 * (a + c);
+            double f = cy - 0.5 * (b + d);
+            FPDFImageObj_SetMatrix(iobj, a, b, c, d, e, f);
+            FPDFPage_InsertObject(pg, iobj);
+            FPDFPage_GenerateContent(pg);
+        }
+        if (bmp) FPDFBitmap_Destroy(bmp);
+        FPDF_ClosePage(pg);
+    }
+
+    bool ok = save_pdf_doc(doc, out_pdf, FPDF_NO_INCREMENTAL, 0, out_error);
+    FPDF_CloseDocument(doc);
+    return ok;
+}
+
+// =============================================================================
 // 9c. Unlock / Remove Password (Native PDFium FPDF_REMOVE_SECURITY)
 // =============================================================================
 bool unlock_pdf_password(
@@ -2233,7 +2497,8 @@ bool protect_pdf_password(
     const std::wstring& out_pdf,
     const std::string& user_password,
     const std::string& owner_password,
-    std::string& out_error) {
+    std::string& out_error,
+    uint32_t perm_flags) {
 
     if (user_password.empty() && owner_password.empty()) {
         out_error = "Enter a password to protect the PDF.";
@@ -2264,8 +2529,15 @@ bool protect_pdf_password(
         }
     }
 
+    uint32_t bits = 0;
+    if (perm_flags & PDF_PERM_PRINT)    bits |= (1u << 2) | (1u << 11);
+    if (perm_flags & PDF_PERM_MODIFY)   bits |= (1u << 3) | (1u << 10);
+    if (perm_flags & PDF_PERM_COPY)     bits |= (1u << 4) | (1u << 9);
+    if (perm_flags & PDF_PERM_ANNOTATE) bits |= (1u << 5) | (1u << 8);
+    int32_t P_val = static_cast<int32_t>(0xFFFFF0C0u | bits);
+
     std::vector<uint8_t> encrypted;
-    if (!encrypt_pdf14_buffer_rc4_128(normalized.data, user_password, owner_password, encrypted, out_error)) {
+    if (!encrypt_pdf14_buffer_rc4_128(normalized.data, user_password, owner_password, encrypted, out_error, P_val)) {
         return false;
     }
     return write_file_atomic(out_pdf, encrypted.data(), encrypted.size(), out_error);
@@ -2590,7 +2862,39 @@ bool compare_pdfs(
 
     DiffComparison cmp = compare_word_streams(old_words, new_words);
 
-    // Visual SSIM similarity across paired pages (capped to first 25 pages for speed)
+    // Visual SSIM similarity + interactive Overlay/Flicker/Side-by-Side page snapshots (capped to first 20 pages)
+    auto base64_encode = [](const std::vector<uint8_t>& in) -> std::string {
+        static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve(((in.size() + 2) / 3) * 4);
+        size_t i = 0;
+        while (i + 3 <= in.size()) {
+            uint32_t v = (static_cast<uint32_t>(in[i]) << 16) | (static_cast<uint32_t>(in[i + 1]) << 8) | in[i + 2];
+            out.push_back(kTbl[(v >> 18) & 63]);
+            out.push_back(kTbl[(v >> 12) & 63]);
+            out.push_back(kTbl[(v >> 6) & 63]);
+            out.push_back(kTbl[v & 63]);
+            i += 3;
+        }
+        if (i < in.size()) {
+            uint32_t v = static_cast<uint32_t>(in[i]) << 16;
+            if (i + 1 < in.size()) v |= static_cast<uint32_t>(in[i + 1]) << 8;
+            out.push_back(kTbl[(v >> 18) & 63]);
+            out.push_back(kTbl[(v >> 12) & 63]);
+            out.push_back(i + 1 < in.size() ? kTbl[(v >> 6) & 63] : '=');
+            out.push_back('=');
+        }
+        return out;
+    };
+
+    struct VisualPagePair {
+        int page_num = 1;
+        double ssim = 1.0;
+        std::string old_b64;
+        std::string new_b64;
+    };
+    std::vector<VisualPagePair> visual_pairs;
+
     double ssim_sum = 0.0;
     int ssim_pages = 0;
     std::vector<std::pair<int, double>> page_ssims;
@@ -2602,18 +2906,33 @@ bool compare_pdfs(
             FPDF_DOCUMENT d1 = FPDF_LoadMemDocument(b1.data(), static_cast<int>(b1.size()), nullptr);
             FPDF_DOCUMENT d2 = FPDF_LoadMemDocument(b2.data(), static_cast<int>(b2.size()), nullptr);
             if (d1 && d2) {
-                int common = (std::min)({ old_pages, new_pages, 25 });
+                int common = (std::min)({ old_pages, new_pages, 20 });
                 for (int i = 0; i < common; ++i) {
                     RenderedPageBgr r1, r2;
-                    if (render_page_bgr_locked(d1, i, 100, 1000, r1) &&
-                        render_page_bgr_locked(d2, i, 100, 1000, r2) &&
-                        r1.width == r2.width && r1.height == r2.height) {
-                        ImageBgr ia{ r1.width, r1.height, r1.stride, std::move(r1.pixels) };
-                        ImageBgr ib{ r2.width, r2.height, r2.stride, std::move(r2.pixels) };
-                        if (auto s = compute_ssim_bgr(ia, ib)) {
-                            ssim_sum += *s;
-                            ++ssim_pages;
-                            page_ssims.emplace_back(i + 1, *s);
+                    if (render_page_bgr_locked(d1, i, 100, 950, r1) &&
+                        render_page_bgr_locked(d2, i, 100, 950, r2)) {
+                        double s_val = -1.0;
+                        if (r1.width == r2.width && r1.height == r2.height) {
+                            ImageBgr ia{ r1.width, r1.height, r1.stride, r1.pixels };
+                            ImageBgr ib{ r2.width, r2.height, r2.stride, r2.pixels };
+                            if (auto s = compute_ssim_bgr(ia, ib)) {
+                                s_val = *s;
+                                ssim_sum += *s;
+                                ++ssim_pages;
+                                page_ssims.emplace_back(i + 1, *s);
+                            }
+                        }
+                        if (visual_pairs.size() < 12 && (s_val < 0.9995 || i == 0)) {
+                            std::vector<uint8_t> j1, j2;
+                            if (encode_bgr_wic(r1.pixels.data(), r1.width, r1.height, r1.stride, false, 0.72f, false, j1) &&
+                                encode_bgr_wic(r2.pixels.data(), r2.width, r2.height, r2.stride, false, 0.72f, false, j2)) {
+                                VisualPagePair vp;
+                                vp.page_num = i + 1;
+                                vp.ssim = s_val;
+                                vp.old_b64 = base64_encode(j1);
+                                vp.new_b64 = base64_encode(j2);
+                                visual_pairs.push_back(std::move(vp));
+                            }
                         }
                     }
                 }
@@ -2632,9 +2951,9 @@ bool compare_pdfs(
          << "<title>PDF Compare: " << html_escape(old_name) << " vs " << html_escape(new_name) << "</title>"
          << "<style>"
          << "body{font-family:Segoe UI,Arial,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:24px;line-height:1.5;}"
-         << ".wrap{max-width:980px;margin:0 auto;}"
+         << ".wrap{max-width:1060px;margin:0 auto;}"
          << ".card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:18px 20px;margin-bottom:16px;box-shadow:0 1px 3px rgba(0,0,0,.05);}"
-         << "h1{margin:0 0 8px;font-size:22px;} .meta{color:#475569;font-size:14px;}"
+         << "h1{margin:0 0 8px;font-size:22px;} h2{margin:0 0 10px;font-size:17px;} .meta{color:#475569;font-size:14px;}"
          << ".stats{display:flex;gap:12px;flex-wrap:wrap;margin-top:12px;}"
          << ".pill{padding:6px 12px;border-radius:999px;font-weight:600;font-size:13px;}"
          << ".rep{background:#fef3c7;color:#92400e;} .ins{background:#dcfce7;color:#166534;} .del{background:#fee2e2;color:#991b1b;} .sim{background:#e0f2fe;color:#075985;}"
@@ -2643,6 +2962,14 @@ bool compare_pdfs(
          << ".hdr{font-size:12px;font-weight:700;color:#475569;margin-bottom:6px;}"
          << ".old{background:#fee2e2;color:#7f1d1d;padding:4px 8px;border-radius:5px;margin:4px 0;}"
          << ".new{background:#dcfce7;color:#14532d;padding:4px 8px;border-radius:5px;margin:4px 0;}"
+         << ".vbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;}"
+         << ".btn{border:1px solid #cbd5e1;background:#f1f5f9;color:#0f172a;padding:6px 12px;border-radius:6px;cursor:pointer;font-weight:600;font-size:13px;}"
+         << ".btn.active{background:#2563eb;color:#fff;border-color:#2563eb;}"
+         << ".stage-overlay{position:relative;display:inline-block;max-width:100%;border:1px solid #cbd5e1;background:#fff;}"
+         << ".stage-overlay img{display:block;max-width:100%;height:auto;}"
+         << ".stage-overlay img.top{position:absolute;left:0;top:0;width:100%;height:100%;}"
+         << ".stage-side{display:grid;grid-template-columns:1fr 1fr;gap:12px;}"
+         << ".stage-side img{width:100%;border:1px solid #cbd5e1;background:#fff;}"
          << "</style></head><body><div class='wrap'><div class='card'>"
          << "<h1>PDF Comparison Report</h1>"
          << "<div class='meta'><b>Old:</b> " << html_escape(old_name) << " (" << old_pages << " pages, " << cmp.old_words << " words)<br>"
@@ -2657,6 +2984,44 @@ bool compare_pdfs(
         html << "<span class='pill sim'>" << buf << "</span>";
     }
     html << "</div></div>";
+
+    if (!visual_pairs.empty()) {
+        html << "<div class='card'><h2>Visual Page Inspector (Overlay / Flicker / Difference / Side-by-Side)</h2>"
+             << "<div class='vbar'>"
+             << "<button class='btn active' id='mOv' onclick='setMode(\"ov\")'>Overlay</button>"
+             << "<button class='btn' id='mDiff' onclick='setMode(\"diff\")'>Highlight Diff</button>"
+             << "<button class='btn' id='mSide' onclick='setMode(\"side\")'>Side-by-Side</button>"
+             << "<button class='btn' onclick='flicker()'>Flicker Old/New</button>"
+             << "<label style='font-size:13px;color:#334155'>Opacity: <input id='op' type='range' min='0' max='100' value='50' oninput='setOp(this.value)'></label>"
+             << "<select id='pgSel' class='btn' onchange='showPg(this.value)'>";
+        for (size_t i = 0; i < visual_pairs.size(); ++i) {
+            char pb[64];
+            if (visual_pairs[i].ssim >= 0.0)
+                std::snprintf(pb, sizeof(pb), "Page %d (SSIM %.1f%%)", visual_pairs[i].page_num, (std::clamp)(visual_pairs[i].ssim * 100.0, 0.0, 100.0));
+            else
+                std::snprintf(pb, sizeof(pb), "Page %d", visual_pairs[i].page_num);
+            html << "<option value='" << i << "'>" << pb << "</option>";
+        }
+        html << "</select></div>"
+             << "<div id='ovBox' class='stage-overlay'><img id='imgOld'><img id='imgNew' class='top' style='opacity:0.5'></div>"
+             << "<div id='sideBox' class='stage-side' style='display:none'>"
+             << "<div><div class='hdr'>OLD</div><img id='sOld'></div>"
+             << "<div><div class='hdr'>NEW</div><img id='sNew'></div></div>"
+             << "<script>const V=[";
+        for (size_t i = 0; i < visual_pairs.size(); ++i) {
+            if (i > 0) html << ",";
+            html << "{o:'data:image/jpeg;base64," << visual_pairs[i].old_b64
+                 << "',n:'data:image/jpeg;base64," << visual_pairs[i].new_b64 << "'}";
+        }
+        html << "];let cur=0,mode='ov';"
+             << "function showPg(i){cur=+i;imgOld.src=sOld.src=V[cur].o;imgNew.src=sNew.src=V[cur].n;}"
+             << "function setOp(v){imgNew.style.opacity=v/100;}"
+             << "function flicker(){if(mode==='side')setMode('ov');const nxt=parseFloat(imgNew.style.opacity)>0.5?0:1;imgNew.style.opacity=nxt;op.value=nxt*100;}"
+             << "function setMode(m){mode=m;mOv.classList.toggle('active',m==='ov');mDiff.classList.toggle('active',m==='diff');mSide.classList.toggle('active',m==='side');"
+             << "ovBox.style.display=(m==='side')?'none':'inline-block';sideBox.style.display=(m==='side')?'grid':'none';"
+             << "imgNew.style.mixBlendMode=(m==='diff')?'difference':'normal';if(m==='diff'){imgNew.style.opacity=1;op.value=100;}else if(m==='ov'){imgNew.style.opacity=0.5;op.value=50;}}"
+             << "showPg(0);</script></div>";
+    }
 
     if (cmp.identical()) {
         html << "<div class='card'><b>No text differences found.</b> Both PDFs contain identical extracted text.</div>";
@@ -2707,6 +3072,914 @@ bool compare_pdfs(
     }
     out_summary = sbuf;
     return true;
+}
+
+// =============================================================================
+// 12. Duplex / Alternate Merge (Interleave Fronts & Backs)
+// =============================================================================
+bool alternate_merge_pdfs(
+    const std::wstring& pdf_odd,
+    const std::wstring& pdf_even,
+    bool reverse_second,
+    const std::wstring& out_pdf,
+    std::string& out_error) {
+
+    std::vector<uint8_t> b1, b2;
+    if (!read_file_bytes(pdf_odd, b1) || b1.empty() || !read_file_bytes(pdf_even, b2) || b2.empty()) {
+        out_error = "Could not read both input PDF files.";
+        return false;
+    }
+
+    ensure_pdfium_ready();
+    std::lock_guard<std::mutex> lk(pdfium_global_mutex());
+
+    FPDF_DOCUMENT d1 = FPDF_LoadMemDocument(b1.data(), static_cast<int>(b1.size()), nullptr);
+    FPDF_DOCUMENT d2 = FPDF_LoadMemDocument(b2.data(), static_cast<int>(b2.size()), nullptr);
+    if (!d1 || !d2) {
+        if (d1) FPDF_CloseDocument(d1);
+        if (d2) FPDF_CloseDocument(d2);
+        out_error = "PDFium could not open one of the input PDFs.";
+        return false;
+    }
+
+    int n1 = FPDF_GetPageCount(d1);
+    int n2 = FPDF_GetPageCount(d2);
+    int mx = (std::max)(n1, n2);
+
+    FPDF_DOCUMENT dst = FPDF_CreateNewDocument();
+    if (!dst) {
+        FPDF_CloseDocument(d1);
+        FPDF_CloseDocument(d2);
+        out_error = "Failed creating output PDF.";
+        return false;
+    }
+
+    int dst_idx = 0;
+    for (int i = 0; i < mx; ++i) {
+        if (i < n1) {
+            int p = i;
+            if (FPDF_ImportPagesByIndex(dst, d1, &p, 1, dst_idx)) ++dst_idx;
+        }
+        if (i < n2) {
+            int p = reverse_second ? (n2 - 1 - i) : i;
+            if (FPDF_ImportPagesByIndex(dst, d2, &p, 1, dst_idx)) ++dst_idx;
+        }
+    }
+
+    bool ok = save_pdf_doc(dst, out_pdf, FPDF_NO_INCREMENTAL, 0, out_error);
+    FPDF_CloseDocument(dst);
+    FPDF_CloseDocument(d1);
+    FPDF_CloseDocument(d2);
+    return ok;
+}
+
+// =============================================================================
+// 13. Split Spreads in Half (Lossless Vertical / Horizontal CropBox Split)
+// =============================================================================
+bool split_pdf_in_half(
+    const std::wstring& in_pdf,
+    const std::wstring& out_pdf,
+    bool horizontal,
+    int& out_pages_created,
+    std::string& out_error) {
+
+    out_pages_created = 0;
+    std::vector<uint8_t> pdf_bytes;
+    if (!read_file_bytes(in_pdf, pdf_bytes) || pdf_bytes.empty()) {
+        out_error = "Could not read input PDF.";
+        return false;
+    }
+
+    ensure_pdfium_ready();
+    std::lock_guard<std::mutex> lk(pdfium_global_mutex());
+
+    FPDF_DOCUMENT src = FPDF_LoadMemDocument(pdf_bytes.data(), static_cast<int>(pdf_bytes.size()), nullptr);
+    if (!src) {
+        out_error = "PDFium could not open input PDF.";
+        return false;
+    }
+    int n = FPDF_GetPageCount(src);
+    FPDF_DOCUMENT dst = FPDF_CreateNewDocument();
+    if (!dst) {
+        FPDF_CloseDocument(src);
+        out_error = "Failed creating output PDF.";
+        return false;
+    }
+
+    int dst_idx = 0;
+    for (int i = 0; i < n; ++i) {
+        int pair[2] = { i, i };
+        if (!FPDF_ImportPagesByIndex(dst, src, pair, 2, dst_idx)) continue;
+
+        FPDF_PAGE p1 = FPDF_LoadPage(dst, dst_idx);
+        FPDF_PAGE p2 = FPDF_LoadPage(dst, dst_idx + 1);
+        if (p1 && p2) {
+            float l = 0, b = 0, r = 0, t = 0;
+            if (!FPDFPage_GetCropBox(p1, &l, &b, &r, &t) && !FPDFPage_GetMediaBox(p1, &l, &b, &r, &t)) {
+                l = 0; b = 0;
+                r = static_cast<float>(FPDF_GetPageWidth(p1));
+                t = static_cast<float>(FPDF_GetPageHeight(p1));
+            }
+            if (!horizontal) {
+                float mid_x = 0.5f * (l + r);
+                FPDFPage_SetCropBox(p1, l, b, mid_x, t);
+                FPDFPage_SetMediaBox(p1, l, b, mid_x, t);
+                FPDFPage_SetCropBox(p2, mid_x, b, r, t);
+                FPDFPage_SetMediaBox(p2, mid_x, b, r, t);
+            } else {
+                float mid_y = 0.5f * (b + t);
+                FPDFPage_SetCropBox(p1, l, mid_y, r, t);
+                FPDFPage_SetMediaBox(p1, l, mid_y, r, t);
+                FPDFPage_SetCropBox(p2, l, b, r, mid_y);
+                FPDFPage_SetMediaBox(p2, l, b, r, mid_y);
+            }
+        }
+        if (p1) FPDF_ClosePage(p1);
+        if (p2) FPDF_ClosePage(p2);
+        dst_idx += 2;
+    }
+
+    out_pages_created = dst_idx;
+    bool ok = save_pdf_doc(dst, out_pdf, FPDF_NO_INCREMENTAL, 0, out_error);
+    FPDF_CloseDocument(dst);
+    FPDF_CloseDocument(src);
+    return ok;
+}
+
+// =============================================================================
+// 14. Organize / Reverse / Delete / Reorder / Insert Blank Pages
+// =============================================================================
+bool organize_pdf_pages(
+    const std::wstring& in_pdf,
+    const std::wstring& out_pdf,
+    const std::string& spec,
+    int& out_final_pages,
+    std::string& out_error) {
+
+    out_final_pages = 0;
+    std::vector<uint8_t> pdf_bytes;
+    if (!read_file_bytes(in_pdf, pdf_bytes) || pdf_bytes.empty()) {
+        out_error = "Could not read input PDF.";
+        return false;
+    }
+
+    ensure_pdfium_ready();
+    std::lock_guard<std::mutex> lk(pdfium_global_mutex());
+
+    FPDF_DOCUMENT src = FPDF_LoadMemDocument(pdf_bytes.data(), static_cast<int>(pdf_bytes.size()), nullptr);
+    if (!src) {
+        out_error = "PDFium could not open input PDF.";
+        return false;
+    }
+    int total = FPDF_GetPageCount(src);
+    if (total <= 0) {
+        FPDF_CloseDocument(src);
+        out_error = "Input PDF has no pages.";
+        return false;
+    }
+
+    std::string s = trim(spec);
+    std::string low = s;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    auto parse_list = [&](const std::string& expr) {
+        std::vector<int> idxs;
+        std::istringstream ss(expr);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            tok = trim(tok);
+            if (tok.empty()) continue;
+            size_t dash = tok.find('-');
+            try {
+                if (dash != std::string::npos) {
+                    int a = std::stoi(trim(tok.substr(0, dash)));
+                    int b = std::stoi(trim(tok.substr(dash + 1)));
+                    int step = (a <= b) ? 1 : -1;
+                    for (int p = a; (step > 0 ? p <= b : p >= b); p += step) {
+                        if (p >= 1 && p <= total) idxs.push_back(p - 1);
+                    }
+                } else {
+                    int p = std::stoi(tok);
+                    if (p >= 1 && p <= total) idxs.push_back(p - 1);
+                }
+            } catch (...) {}
+        }
+        return idxs;
+    };
+
+    FPDF_DOCUMENT dst = FPDF_CreateNewDocument();
+    if (!dst) {
+        FPDF_CloseDocument(src);
+        out_error = "Failed creating output PDF.";
+        return false;
+    }
+
+    if (low == "reverse" || low.empty()) {
+        std::vector<int> rev;
+        rev.reserve(static_cast<size_t>(total));
+        for (int i = total - 1; i >= 0; --i) rev.push_back(i);
+        FPDF_ImportPagesByIndex(dst, src, rev.data(), static_cast<unsigned long>(rev.size()), 0);
+    } else if (low.rfind("delete:", 0) == 0) {
+        auto del = parse_list(s.substr(7));
+        std::vector<bool> skip(static_cast<size_t>(total), false);
+        for (int idx : del) skip[static_cast<size_t>(idx)] = true;
+        std::vector<int> keep;
+        for (int i = 0; i < total; ++i) if (!skip[static_cast<size_t>(i)]) keep.push_back(i);
+        if (keep.empty()) {
+            FPDF_CloseDocument(dst);
+            FPDF_CloseDocument(src);
+            out_error = "Cannot delete all pages from the PDF.";
+            return false;
+        }
+        FPDF_ImportPagesByIndex(dst, src, keep.data(), static_cast<unsigned long>(keep.size()), 0);
+    } else if (low.rfind("insert_blank:", 0) == 0) {
+        int after_p = 0;
+        try { after_p = std::stoi(trim(s.substr(13))); } catch (...) { after_p = 0; }
+        after_p = (std::clamp)(after_p, 0, total);
+        std::vector<int> all_idx(static_cast<size_t>(total));
+        for (int i = 0; i < total; ++i) all_idx[static_cast<size_t>(i)] = i;
+        FPDF_ImportPagesByIndex(dst, src, all_idx.data(), static_cast<unsigned long>(all_idx.size()), 0);
+        double w = 595.28, h = 841.89;
+        if (FPDF_PAGE ref = FPDF_LoadPage(src, (std::min)(after_p, total - 1))) {
+            w = FPDF_GetPageWidth(ref);
+            h = FPDF_GetPageHeight(ref);
+            FPDF_ClosePage(ref);
+        }
+        FPDF_PAGE blank = FPDFPage_New(dst, after_p, w, h);
+        if (blank) {
+            FPDFPage_GenerateContent(blank);
+            FPDF_ClosePage(blank);
+        }
+    } else {
+        auto order = parse_list(s);
+        if (order.empty()) {
+            FPDF_CloseDocument(dst);
+            FPDF_CloseDocument(src);
+            out_error = "Invalid page specification. Examples: reverse, delete:2,4-5, 3,1,1,2-4, insert_blank:2";
+            return false;
+        }
+        FPDF_ImportPagesByIndex(dst, src, order.data(), static_cast<unsigned long>(order.size()), 0);
+    }
+
+    out_final_pages = FPDF_GetPageCount(dst);
+    bool ok = save_pdf_doc(dst, out_pdf, FPDF_NO_INCREMENTAL, 0, out_error);
+    FPDF_CloseDocument(dst);
+    FPDF_CloseDocument(src);
+    return ok;
+}
+
+// =============================================================================
+// 15. Standardize Page Dimensions (Lossless Vector Scale & Center to A4 / Letter)
+// =============================================================================
+bool standardize_pdf_page_size(
+    const std::wstring& in_pdf,
+    const std::wstring& out_pdf,
+    int size_preset,
+    bool fill_instead_of_fit,
+    std::string& out_error) {
+
+    double tw = 595.28, th = 841.89; // A4 Portrait
+    if (size_preset == 1) { tw = 841.89; th = 595.28; }
+    else if (size_preset == 2) { tw = 612.0; th = 792.0; }
+    else if (size_preset == 3) { tw = 792.0; th = 612.0; }
+
+    std::vector<uint8_t> pdf_bytes;
+    if (!read_file_bytes(in_pdf, pdf_bytes) || pdf_bytes.empty()) {
+        out_error = "Could not read input PDF.";
+        return false;
+    }
+
+    ensure_pdfium_ready();
+    std::lock_guard<std::mutex> lk(pdfium_global_mutex());
+
+    FPDF_DOCUMENT src = FPDF_LoadMemDocument(pdf_bytes.data(), static_cast<int>(pdf_bytes.size()), nullptr);
+    if (!src) {
+        out_error = "PDFium could not open input PDF.";
+        return false;
+    }
+    int n = FPDF_GetPageCount(src);
+    FPDF_DOCUMENT dst = FPDF_CreateNewDocument();
+    if (!dst) {
+        FPDF_CloseDocument(src);
+        out_error = "Failed creating output PDF.";
+        return false;
+    }
+
+    for (int i = 0; i < n; ++i) {
+        double sw = 595.28, sh = 841.89;
+        if (FPDF_PAGE sp = FPDF_LoadPage(src, i)) {
+            sw = FPDF_GetPageWidth(sp);
+            sh = FPDF_GetPageHeight(sp);
+            FPDF_ClosePage(sp);
+        }
+        if (sw <= 1.0) sw = tw;
+        if (sh <= 1.0) sh = th;
+
+        FPDF_XOBJECT xobj = FPDF_NewXObjectFromPage(dst, src, i);
+        FPDF_PAGE dp = FPDFPage_New(dst, i, tw, th);
+        if (xobj && dp) {
+            FPDF_PAGEOBJECT form = FPDF_NewFormObjectFromXObject(xobj);
+            if (form) {
+                double sx = tw / sw;
+                double sy = th / sh;
+                double sc = fill_instead_of_fit ? (std::max)(sx, sy) : (std::min)(sx, sy);
+                double tx = 0.5 * (tw - sw * sc);
+                double ty = 0.5 * (th - sh * sc);
+                FPDFPageObj_Transform(form, sc, 0.0, 0.0, sc, tx, ty);
+                FPDFPage_InsertObject(dp, form);
+            }
+            FPDFPage_GenerateContent(dp);
+        }
+        if (dp) FPDF_ClosePage(dp);
+        if (xobj) FPDF_CloseXObject(xobj);
+    }
+
+    bool ok = save_pdf_doc(dst, out_pdf, FPDF_NO_INCREMENTAL, 0, out_error);
+    FPDF_CloseDocument(dst);
+    FPDF_CloseDocument(src);
+    return ok;
+}
+
+// =============================================================================
+// 16. N-Up (2, 4, 6, or 9 Pages per A4 Sheet via FPDF_ImportNPagesToOne)
+// =============================================================================
+bool nup_pdf(
+    const std::wstring& in_pdf,
+    const std::wstring& out_pdf,
+    int pages_per_sheet,
+    bool landscape,
+    std::string& out_error) {
+
+    size_t cols = 2, rows = 1;
+    if (pages_per_sheet == 4) { cols = 2; rows = 2; }
+    else if (pages_per_sheet == 6) { cols = landscape ? 3 : 2; rows = landscape ? 2 : 3; }
+    else if (pages_per_sheet == 9) { cols = 3; rows = 3; }
+    else { cols = landscape ? 2 : 1; rows = landscape ? 1 : 2; }
+
+    float out_w = landscape ? 841.89f : 595.28f;
+    float out_h = landscape ? 595.28f : 841.89f;
+
+    std::vector<uint8_t> pdf_bytes;
+    if (!read_file_bytes(in_pdf, pdf_bytes) || pdf_bytes.empty()) {
+        out_error = "Could not read input PDF.";
+        return false;
+    }
+
+    ensure_pdfium_ready();
+    std::lock_guard<std::mutex> lk(pdfium_global_mutex());
+
+    FPDF_DOCUMENT src = FPDF_LoadMemDocument(pdf_bytes.data(), static_cast<int>(pdf_bytes.size()), nullptr);
+    if (!src) {
+        out_error = "PDFium could not open input PDF.";
+        return false;
+    }
+
+    FPDF_DOCUMENT dst = FPDF_ImportNPagesToOne(src, out_w, out_h, cols, rows);
+    if (!dst) {
+        FPDF_CloseDocument(src);
+        out_error = "PDFium N-Up layout failed.";
+        return false;
+    }
+
+    bool ok = save_pdf_doc(dst, out_pdf, FPDF_NO_INCREMENTAL, 0, out_error);
+    FPDF_CloseDocument(dst);
+    FPDF_CloseDocument(src);
+    return ok;
+}
+
+// =============================================================================
+// 17. Crop Margins (Lossless CropBox/MediaBox Trim in Millimeters)
+// =============================================================================
+bool crop_pdf_margins(
+    const std::wstring& in_pdf,
+    const std::wstring& out_pdf,
+    double left_mm,
+    double top_mm,
+    double right_mm,
+    double bottom_mm,
+    std::string& out_error) {
+
+    std::vector<uint8_t> pdf_bytes;
+    if (!read_file_bytes(in_pdf, pdf_bytes) || pdf_bytes.empty()) {
+        out_error = "Could not read input PDF.";
+        return false;
+    }
+
+    constexpr double kMmToPt = 72.0 / 25.4;
+    float dl = static_cast<float>((std::max)(0.0, left_mm) * kMmToPt);
+    float dt = static_cast<float>((std::max)(0.0, top_mm) * kMmToPt);
+    float dr = static_cast<float>((std::max)(0.0, right_mm) * kMmToPt);
+    float db = static_cast<float>((std::max)(0.0, bottom_mm) * kMmToPt);
+
+    ensure_pdfium_ready();
+    std::lock_guard<std::mutex> lk(pdfium_global_mutex());
+
+    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdf_bytes.data(), static_cast<int>(pdf_bytes.size()), nullptr);
+    if (!doc) {
+        out_error = "PDFium could not open input PDF.";
+        return false;
+    }
+
+    int n = FPDF_GetPageCount(doc);
+    for (int i = 0; i < n; ++i) {
+        FPDF_PAGE pg = FPDF_LoadPage(doc, i);
+        if (!pg) continue;
+        float l = 0, b = 0, r = 0, t = 0;
+        if (!FPDFPage_GetCropBox(pg, &l, &b, &r, &t) && !FPDFPage_GetMediaBox(pg, &l, &b, &r, &t)) {
+            l = 0; b = 0;
+            r = static_cast<float>(FPDF_GetPageWidth(pg));
+            t = static_cast<float>(FPDF_GetPageHeight(pg));
+        }
+        float nl = l + dl, nb = b + db, nr = r - dr, nt = t - dt;
+        if (nr - nl >= 36.0f && nt - nb >= 36.0f) {
+            FPDFPage_SetCropBox(pg, nl, nb, nr, nt);
+            FPDFPage_SetMediaBox(pg, nl, nb, nr, nt);
+        }
+        FPDF_ClosePage(pg);
+    }
+
+    bool ok = save_pdf_doc(doc, out_pdf, FPDF_NO_INCREMENTAL, 0, out_error);
+    FPDF_CloseDocument(doc);
+    return ok;
+}
+
+// =============================================================================
+// 18. Add Page Numbers & Header/Footer (Full Greek + English Unicode CID Font)
+// =============================================================================
+bool add_page_numbers_header_footer_pdf(
+    const std::wstring& in_pdf,
+    const std::wstring& out_pdf,
+    const std::string& header_text,
+    const std::string& footer_text,
+    bool add_page_numbers,
+    bool format_x_of_y,
+    int number_position,
+    int font_size_pt,
+    std::string& out_error) {
+
+    std::vector<uint8_t> pdf_bytes;
+    if (!read_file_bytes(in_pdf, pdf_bytes) || pdf_bytes.empty()) {
+        out_error = "Could not read input PDF.";
+        return false;
+    }
+    const auto& font_ttf = get_system_unicode_ttf();
+    if (font_ttf.empty()) {
+        out_error = "Could not load Windows TrueType font.";
+        return false;
+    }
+
+    ensure_pdfium_ready();
+    std::lock_guard<std::mutex> lk(pdfium_global_mutex());
+
+    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdf_bytes.data(), static_cast<int>(pdf_bytes.size()), nullptr);
+    if (!doc) {
+        out_error = "PDFium could not open input PDF.";
+        return false;
+    }
+    FPDF_FONT font = FPDFText_LoadFont(doc, font_ttf.data(), static_cast<uint32_t>(font_ttf.size()),
+                                       FPDF_FONT_TRUETYPE, TRUE);
+    if (!font) {
+        FPDF_CloseDocument(doc);
+        out_error = "Failed loading Unicode CID font.";
+        return false;
+    }
+
+    float fsize = static_cast<float>((std::clamp)(font_size_pt, 7, 32));
+    int n = FPDF_GetPageCount(doc);
+    std::wstring w_hdr = utf8_to_wide(trim(header_text));
+    std::wstring w_ftr = utf8_to_wide(trim(footer_text));
+
+    auto place_text = [&](FPDF_PAGE pg, const std::wstring& wt, int align, double y) {
+        if (wt.empty()) return;
+        FPDF_PAGEOBJECT tobj = FPDFPageObj_CreateTextObj(doc, font, fsize);
+        if (!tobj) return;
+        FPDFText_SetText(tobj, reinterpret_cast<FPDF_WIDESTRING>(wt.c_str()));
+        FPDFPageObj_SetFillColor(tobj, 45, 45, 45, 235);
+        float l = 0, b = 0, r = 0, t = 0;
+        double tw = 40.0;
+        if (FPDFPageObj_GetBounds(tobj, &l, &b, &r, &t)) tw = r - l;
+        double pw = FPDF_GetPageWidth(pg);
+        double x = 32.0;
+        if (align == 1) x = 0.5 * (pw - tw);
+        else if (align == 2) x = (std::max)(24.0, pw - tw - 32.0);
+        FPDFPageObj_Transform(tobj, 1.0, 0.0, 0.0, 1.0, x, y);
+        FPDFPage_InsertObject(pg, tobj);
+    };
+
+    for (int i = 0; i < n; ++i) {
+        FPDF_PAGE pg = FPDF_LoadPage(doc, i);
+        if (!pg) continue;
+        double ph = FPDF_GetPageHeight(pg);
+        if (!w_hdr.empty()) place_text(pg, w_hdr, 1, ph - 28.0);
+        if (!w_ftr.empty()) place_text(pg, w_ftr, (add_page_numbers && number_position == 0) ? 0 : 1, 18.0);
+        if (add_page_numbers) {
+            std::wstring num_w = format_x_of_y
+                ? (L"Page " + std::to_wstring(i + 1) + L" / " + std::to_wstring(n))
+                : std::to_wstring(i + 1);
+            int align = 1;
+            double y = 18.0;
+            if (number_position == 1) { align = 2; y = 18.0; }
+            else if (number_position == 2) { align = 0; y = 18.0; }
+            else if (number_position == 3) { align = 2; y = ph - 28.0; }
+            else if (number_position == 4) { align = 1; y = ph - 28.0; }
+            place_text(pg, num_w, align, y);
+        }
+        FPDFPage_GenerateContent(pg);
+        FPDF_ClosePage(pg);
+    }
+
+    bool ok = save_pdf_doc(doc, out_pdf, FPDF_SUBSET_NEW_FONTS | FPDF_NO_INCREMENTAL, 0, out_error);
+    FPDFFont_Close(font);
+    FPDF_CloseDocument(doc);
+    return ok;
+}
+
+// =============================================================================
+// 19. Flatten Forms, Strip Annotations, & Sanitize Metadata
+// =============================================================================
+bool flatten_and_strip_pdf(
+    const std::wstring& in_pdf,
+    const std::wstring& out_pdf,
+    bool flatten_forms,
+    bool strip_annotations,
+    bool strip_metadata,
+    int& out_annots_removed,
+    std::string& out_error) {
+
+    out_annots_removed = 0;
+    std::vector<uint8_t> pdf_bytes;
+    if (!read_file_bytes(in_pdf, pdf_bytes) || pdf_bytes.empty()) {
+        out_error = "Could not read input PDF.";
+        return false;
+    }
+
+    ensure_pdfium_ready();
+    std::lock_guard<std::mutex> lk(pdfium_global_mutex());
+
+    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdf_bytes.data(), static_cast<int>(pdf_bytes.size()), nullptr);
+    if (!doc) {
+        out_error = "PDFium could not open input PDF.";
+        return false;
+    }
+
+    int n = FPDF_GetPageCount(doc);
+    for (int i = 0; i < n; ++i) {
+        FPDF_PAGE pg = FPDF_LoadPage(doc, i);
+        if (!pg) continue;
+        if (strip_annotations) {
+            int ac = FPDFPage_GetAnnotCount(pg);
+            for (int k = ac - 1; k >= 0; --k) {
+                if (FPDFPage_RemoveAnnot(pg, k)) ++out_annots_removed;
+            }
+        }
+        if (flatten_forms) {
+            FPDFPage_Flatten(pg, FLAT_NORMALDISPLAY);
+        }
+        FPDFPage_GenerateContent(pg);
+        FPDF_ClosePage(pg);
+    }
+
+    bool ok = false;
+    if (strip_metadata) {
+        FPDF_DOCUMENT clean = FPDF_CreateNewDocument();
+        if (clean && FPDF_ImportPages(clean, doc, nullptr, 0)) {
+            ok = save_pdf_doc(clean, out_pdf, FPDF_NO_INCREMENTAL, 0, out_error);
+        } else {
+            out_error = "Failed stripping metadata into clean PDF.";
+        }
+        if (clean) FPDF_CloseDocument(clean);
+    } else {
+        ok = save_pdf_doc(doc, out_pdf, FPDF_NO_INCREMENTAL, 0, out_error);
+    }
+
+    FPDF_CloseDocument(doc);
+    return ok;
+}
+
+// =============================================================================
+// 20. Convert Multi-Page TIFF / JPG / PNG / BMP / WebP -> Clean PDF (Windows WIC)
+// =============================================================================
+bool convert_images_or_tiff_to_pdf(
+    const std::vector<std::wstring>& input_files,
+    const std::wstring& out_pdf,
+    bool enhance_scan,
+    int& out_pages_added,
+    std::string& out_error) {
+
+    out_pages_added = 0;
+    if (input_files.empty()) {
+        out_error = "No input image files provided.";
+        return false;
+    }
+
+    HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool need_uninit = SUCCEEDED(co_hr);
+    IWICImagingFactory* factory = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
+        if (need_uninit) CoUninitialize();
+        out_error = "Failed initializing Windows Imaging Component (WIC).";
+        return false;
+    }
+
+    ensure_pdfium_ready();
+    std::lock_guard<std::mutex> lk(pdfium_global_mutex());
+    FPDF_DOCUMENT dst = FPDF_CreateNewDocument();
+    if (!dst) {
+        factory->Release();
+        if (need_uninit) CoUninitialize();
+        out_error = "Failed creating output PDF.";
+        return false;
+    }
+
+    for (const auto& fpath : input_files) {
+        IWICBitmapDecoder* decoder = nullptr;
+        if (FAILED(factory->CreateDecoderFromFilename(fpath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder))) {
+            continue;
+        }
+        UINT frame_count = 0;
+        if (FAILED(decoder->GetFrameCount(&frame_count))) frame_count = 1;
+
+        for (UINT fi = 0; fi < frame_count; ++fi) {
+            IWICBitmapFrameDecode* frame = nullptr;
+            IWICFormatConverter* conv = nullptr;
+            if (SUCCEEDED(decoder->GetFrame(fi, &frame)) &&
+                SUCCEEDED(factory->CreateFormatConverter(&conv)) &&
+                SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+                UINT w = 0, h = 0;
+                double dpi_x = 150.0, dpi_y = 150.0;
+                frame->GetResolution(&dpi_x, &dpi_y);
+                if (dpi_x < 50.0 || dpi_x > 1200.0) dpi_x = 150.0;
+                if (dpi_y < 50.0 || dpi_y > 1200.0) dpi_y = 150.0;
+                if (SUCCEEDED(conv->GetSize(&w, &h)) && w > 0 && h > 0) {
+                    UINT stride = w * 3;
+                    ImageBgr bgr;
+                    bgr.width = static_cast<int>(w);
+                    bgr.height = static_cast<int>(h);
+                    bgr.stride = static_cast<int>(stride);
+                    bgr.pixels.resize(static_cast<size_t>(stride) * static_cast<size_t>(h));
+                    if (SUCCEEDED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(bgr.pixels.size()), bgr.pixels.data()))) {
+                        ImageBgr final_img = std::move(bgr);
+                        if (enhance_scan) {
+                            ImageBgr enh;
+                            bool cropped = false;
+                            if (enhance_camera_photo_bgr(final_img, ScanLook::Colour, 75, true, cropped, enh)) {
+                                final_img = std::move(enh);
+                            }
+                        }
+                        std::vector<uint8_t> jpeg;
+                        if (encode_bgr_wic(final_img.pixels.data(), final_img.width, final_img.height,
+                                           final_img.stride, false, 0.85f, false, jpeg) && !jpeg.empty()) {
+                            double pw = (static_cast<double>(final_img.width) / dpi_x) * 72.0;
+                            double ph = (static_cast<double>(final_img.height) / dpi_y) * 72.0;
+                            if (pw > 900.0 || ph > 1200.0) {
+                                double sc = (final_img.width > final_img.height) ? (841.89 / pw) : (595.28 / pw);
+                                pw *= sc;
+                                ph *= sc;
+                            }
+                            if (append_jpeg_page_locked(dst, out_pages_added, jpeg, pw, ph)) {
+                                ++out_pages_added;
+                            }
+                        }
+                    }
+                }
+            }
+            if (conv) conv->Release();
+            if (frame) frame->Release();
+        }
+        decoder->Release();
+    }
+
+    factory->Release();
+    if (need_uninit) CoUninitialize();
+
+    if (out_pages_added == 0) {
+        FPDF_CloseDocument(dst);
+        out_error = "No readable image frames found in the selected files.";
+        return false;
+    }
+
+    bool ok = save_pdf_doc(dst, out_pdf, FPDF_NO_INCREMENTAL, 0, out_error);
+    FPDF_CloseDocument(dst);
+    return ok;
+}
+
+// =============================================================================
+// 21. Export PDF Pages to PNG or JPEG Images
+// =============================================================================
+bool export_pdf_to_images(
+    const std::wstring& in_pdf,
+    const std::wstring& out_dir,
+    bool as_png,
+    int dpi,
+    std::vector<std::wstring>& out_files,
+    std::string& out_error) {
+
+    out_files.clear();
+    std::vector<uint8_t> pdf_bytes;
+    if (!read_file_bytes(in_pdf, pdf_bytes) || pdf_bytes.empty()) {
+        out_error = "Could not read input PDF.";
+        return false;
+    }
+
+    std::error_code ec;
+    fs::create_directories(fs::path(out_dir), ec);
+    std::wstring stem = fs::path(in_pdf).stem().wstring();
+    std::wstring ext = as_png ? L".png" : L".jpg";
+    int clamped_dpi = (std::clamp)(dpi, 72, 400);
+
+    ensure_pdfium_ready();
+    std::lock_guard<std::mutex> lk(pdfium_global_mutex());
+
+    FPDF_DOCUMENT src = FPDF_LoadMemDocument(pdf_bytes.data(), static_cast<int>(pdf_bytes.size()), nullptr);
+    if (!src) {
+        out_error = "PDFium could not open input PDF.";
+        return false;
+    }
+    int n = FPDF_GetPageCount(src);
+    for (int i = 0; i < n; ++i) {
+        RenderedPageBgr img;
+        if (!render_page_bgr_locked(src, i, clamped_dpi, 4000, img)) continue;
+        std::vector<uint8_t> enc;
+        if (!encode_bgr_wic(img.pixels.data(), img.width, img.height, img.stride, as_png, 0.88f, false, enc) || enc.empty()) {
+            continue;
+        }
+        wchar_t num_buf[16];
+        std::swprintf(num_buf, 16, L"_p%03d", i + 1);
+        std::wstring out_p = (fs::path(out_dir) / (stem + num_buf + ext)).wstring();
+        std::string werr;
+        if (write_file_atomic(out_p, enc.data(), enc.size(), werr)) {
+            out_files.push_back(out_p);
+        }
+    }
+    FPDF_CloseDocument(src);
+
+    if (out_files.empty()) {
+        out_error = "No page images could be exported.";
+        return false;
+    }
+    return true;
+}
+
+// =============================================================================
+// 22. Fast Native PDFium Page Preview Renderer (32bpp BGRA for Win32 Preview Pane)
+// =============================================================================
+bool render_pdf_page_preview_bgra(
+    const std::wstring& pdf_path,
+    int page_idx_0based,
+    int max_w,
+    int max_h,
+    std::vector<uint8_t>& out_bgra,
+    int& out_w,
+    int& out_h,
+    int& out_page_count) {
+
+    out_bgra.clear();
+    out_w = 0;
+    out_h = 0;
+    out_page_count = 0;
+
+    std::vector<uint8_t> pdf_bytes;
+    if (!read_file_bytes(pdf_path, pdf_bytes) || pdf_bytes.empty()) return false;
+
+    ensure_pdfium_ready();
+    std::lock_guard<std::mutex> lk(pdfium_global_mutex());
+
+    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdf_bytes.data(), static_cast<int>(pdf_bytes.size()), nullptr);
+    if (!doc) return false;
+
+    out_page_count = FPDF_GetPageCount(doc);
+    if (out_page_count <= 0) {
+        FPDF_CloseDocument(doc);
+        return false;
+    }
+    int idx = (std::clamp)(page_idx_0based, 0, out_page_count - 1);
+
+    FPDF_PAGE pg = FPDF_LoadPage(doc, idx);
+    if (!pg) {
+        FPDF_CloseDocument(doc);
+        return false;
+    }
+
+    double pw = FPDF_GetPageWidth(pg);
+    double ph = FPDF_GetPageHeight(pg);
+    if (pw <= 1.0) pw = 595.0;
+    if (ph <= 1.0) ph = 842.0;
+
+    int mw = (std::clamp)(max_w, 120, 1600);
+    int mh = (std::clamp)(max_h, 120, 1600);
+    double sc = (std::min)(static_cast<double>(mw) / pw, static_cast<double>(mh) / ph);
+    int rw = (std::max)(1, static_cast<int>(std::lround(pw * sc)));
+    int rh = (std::max)(1, static_cast<int>(std::lround(ph * sc)));
+
+    FPDF_BITMAP bmp = FPDFBitmap_Create(rw, rh, 0);
+    if (!bmp) {
+        FPDF_ClosePage(pg);
+        FPDF_CloseDocument(doc);
+        return false;
+    }
+
+    FPDFBitmap_FillRect(bmp, 0, 0, rw, rh, 0xFFFFFFFF);
+    FPDF_RenderPageBitmap(bmp, pg, 0, 0, rw, rh, 0, FPDF_ANNOT | FPDF_LCD_TEXT);
+
+    int stride = FPDFBitmap_GetStride(bmp);
+    const auto* buf = static_cast<const uint8_t*>(FPDFBitmap_GetBuffer(bmp));
+    if (buf && stride >= rw * 4) {
+        out_w = rw;
+        out_h = rh;
+        out_bgra.resize(static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4);
+        for (int y = 0; y < rh; ++y) {
+            std::memcpy(out_bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(rw) * 4,
+                        buf + static_cast<size_t>(y) * static_cast<size_t>(stride),
+                        static_cast<size_t>(rw) * 4);
+        }
+    }
+
+    FPDFBitmap_Destroy(bmp);
+    FPDF_ClosePage(pg);
+    FPDF_CloseDocument(doc);
+    return !out_bgra.empty();
+}
+
+// =============================================================================
+// 23. Quick Single-Page Lossless Rotate & Delete (for MainWindow Edit PDF button)
+// =============================================================================
+bool rotate_single_page_pdf(
+    const std::wstring& in_pdf,
+    const std::wstring& out_pdf,
+    int page_idx_0based,
+    int delta_deg_cw,
+    std::string& out_error) {
+
+    std::vector<uint8_t> pdf_bytes;
+    if (!read_file_bytes(in_pdf, pdf_bytes) || pdf_bytes.empty()) {
+        out_error = "Could not read input PDF.";
+        return false;
+    }
+
+    ensure_pdfium_ready();
+    std::lock_guard<std::mutex> lk(pdfium_global_mutex());
+
+    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdf_bytes.data(), static_cast<int>(pdf_bytes.size()), nullptr);
+    if (!doc) {
+        out_error = "PDFium could not open input PDF.";
+        return false;
+    }
+    int n = FPDF_GetPageCount(doc);
+    if (page_idx_0based < 0 || page_idx_0based >= n) {
+        FPDF_CloseDocument(doc);
+        out_error = "Page index out of range.";
+        return false;
+    }
+
+    FPDF_PAGE pg = FPDF_LoadPage(doc, page_idx_0based);
+    if (pg) {
+        int cur = FPDFPage_GetRotation(pg); // 0=0, 1=90, 2=180, 3=270
+        int step = ((delta_deg_cw / 90) % 4 + 4) % 4;
+        FPDFPage_SetRotation(pg, (cur + step) % 4);
+        FPDF_ClosePage(pg);
+    }
+
+    bool ok = save_pdf_doc(doc, out_pdf, FPDF_NO_INCREMENTAL, 0, out_error);
+    FPDF_CloseDocument(doc);
+    return ok;
+}
+
+bool delete_single_page_pdf(
+    const std::wstring& in_pdf,
+    const std::wstring& out_pdf,
+    int page_idx_0based,
+    std::string& out_error) {
+
+    std::vector<uint8_t> pdf_bytes;
+    if (!read_file_bytes(in_pdf, pdf_bytes) || pdf_bytes.empty()) {
+        out_error = "Could not read input PDF.";
+        return false;
+    }
+
+    ensure_pdfium_ready();
+    std::lock_guard<std::mutex> lk(pdfium_global_mutex());
+
+    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdf_bytes.data(), static_cast<int>(pdf_bytes.size()), nullptr);
+    if (!doc) {
+        out_error = "PDFium could not open input PDF.";
+        return false;
+    }
+    int n = FPDF_GetPageCount(doc);
+    if (n <= 1) {
+        FPDF_CloseDocument(doc);
+        out_error = "Cannot delete the only page of a 1-page PDF.";
+        return false;
+    }
+    if (page_idx_0based < 0 || page_idx_0based >= n) {
+        FPDF_CloseDocument(doc);
+        out_error = "Page index out of range.";
+        return false;
+    }
+
+    FPDFPage_Delete(doc, page_idx_0based);
+    bool ok = save_pdf_doc(doc, out_pdf, FPDF_NO_INCREMENTAL, 0, out_error);
+    FPDF_CloseDocument(doc);
+    return ok;
 }
 
 } // namespace docvault

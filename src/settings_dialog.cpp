@@ -1,4 +1,5 @@
 #include "settings_dialog.h"
+#include "pdf_ocr.h"
 #include "text_utils.h"
 
 #include <commctrl.h>
@@ -110,8 +111,8 @@ bool pick_folder_simple(HWND owner, const wchar_t* title, std::wstring& out_fold
 
 void update_ocr_controls_enabled(SettingsDialogState* st) {
     int sel = static_cast<int>(SendMessageW(st->hOcrEngine, CB_GETCURSEL, 0, 0));
-    BOOL use_paddle = (sel == 1) ? TRUE : FALSE;
-    BOOL use_tess = use_paddle ? FALSE : TRUE;
+    BOOL use_tess = (sel == 0 || sel == 3) ? TRUE : FALSE;
+    BOOL use_paddle = (sel == 1 || sel == 3) ? TRUE : FALSE;
 
     EnableWindow(st->hTessPath, use_tess);
     EnableWindow(st->hTessBrowse, use_tess);
@@ -154,13 +155,25 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             };
 
             // OCR & Performance GroupBox
-            make(L"BUTTON", L"OCR Engine (Tesseract / PaddleOCR PP-OCRv5) & PDF Limits", BS_GROUPBOX, 0, 14, 10, 556, 402, 0);
+            make(L"BUTTON", L"OCR Engine (All Available Methods) & PDF Limits", BS_GROUPBOX, 0, 14, 10, 556, 402, 0);
 
             make(L"STATIC", L"OCR Engine:", 0, 0, 28, 36, 108, 22, 0);
-            st->hOcrEngine = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 140, 33, 326, 120, ID_SET_OCR_ENGINE);
-            SendMessageW(st->hOcrEngine, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Tesseract OCR (Classic Multi-Core)"));
-            SendMessageW(st->hOcrEngine, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"PaddleOCR (PP-OCRv5 — Faster & More Accurate)"));
-            SendMessageW(st->hOcrEngine, CB_SETCURSEL, static_cast<WPARAM>(st->settings->ocr_engine == OcrEngine::PaddleOCR ? 1 : 0), 0);
+            st->hOcrEngine = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 140, 33, 416, 160, ID_SET_OCR_ENGINE);
+            SendMessageW(st->hOcrEngine, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Tesseract OCR (Classic Multi-Core + Word-Level Greek TSV)"));
+            SendMessageW(st->hOcrEngine, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"PaddleOCR (PP-OCRv5 Neural GPU/CPU — Receipts & Scans)"));
+            {
+                std::string wlangs = list_windows_ocr_languages();
+                std::wstring win_lbl = L"Windows Built-in OCR (Instant Native OS";
+                if (!wlangs.empty()) win_lbl += L" — " + utf8_to_wide(wlangs);
+                win_lbl += L")";
+                SendMessageW(st->hOcrEngine, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(win_lbl.c_str()));
+            }
+            SendMessageW(st->hOcrEngine, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Hybrid Best-of-Both (Auto-Pick Best of PaddleOCR + Tesseract)"));
+            {
+                int cur_eng = static_cast<int>(st->settings->ocr_engine);
+                if (cur_eng < 0 || cur_eng > 3) cur_eng = 0;
+                SendMessageW(st->hOcrEngine, CB_SETCURSEL, static_cast<WPARAM>(cur_eng), 0);
+            }
 
             make(L"STATIC", L"Tesseract Exe:", 0, 0, 28, 67, 108, 22, 0);
             st->hTessPath = make(L"EDIT", utf8_to_wide(st->settings->tesseract_path).c_str(),
@@ -309,7 +322,8 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 
             if (id == ID_SET_SAVE && code == BN_CLICKED) {
                 int eng_sel = static_cast<int>(SendMessageW(st->hOcrEngine, CB_GETCURSEL, 0, 0));
-                st->settings->ocr_engine = (eng_sel == 1) ? OcrEngine::PaddleOCR : OcrEngine::Tesseract;
+                if (eng_sel < 0 || eng_sel > 3) eng_sel = 0;
+                st->settings->ocr_engine = static_cast<OcrEngine>(eng_sel);
 
                 st->settings->tesseract_path = trim(get_ctrl_utf8(st->hTessPath));
                 st->settings->tesseract_langs = trim(get_ctrl_utf8(st->hTessLangs));

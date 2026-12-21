@@ -1,14 +1,15 @@
-C:\Coding\Scanner troubleshoot\src\main.cpp;C:\Coding\Scanner troubleshoot\build\DocVault.dir\Release\main.obj
-C:\Coding\Scanner troubleshoot\src\text_utils.cpp;C:\Coding\Scanner troubleshoot\build\DocVault.dir\Release\text_utils.obj
-C:\Coding\Scanner troubleshoot\src\database.cpp;C:\Coding\Scanner troubleshoot\build\DocVault.dir\Release\database.obj
-C:\Coding\Scanner troubleshoot\src\pdf_ocr.cpp;C:\Coding\Scanner troubleshoot\build\DocVault.dir\Release\pdf_ocr.obj
-C:\Coding\Scanner troubleshoot\src\pdf_enhance.cpp;C:\Coding\Scanner troubleshoot\build\DocVault.dir\Release\pdf_enhance.obj
-C:\Coding\Scanner troubleshoot\src\pdf_tools.cpp;C:\Coding\Scanner troubleshoot\build\DocVault.dir\Release\pdf_tools.obj
-C:\Coding\Scanner troubleshoot\src\mobile_scanner.cpp;C:\Coding\Scanner troubleshoot\build\DocVault.dir\Release\mobile_scanner.obj
-C:\Coding\Scanner troubleshoot\src\pdf_tools_dialog.cpp;C:\Coding\Scanner troubleshoot\build\DocVault.dir\Release\pdf_tools_dialog.obj
-C:\Coding\Scanner troubleshoot\src\doc_parser.cpp;C:\Coding\Scanner troubleshoot\build\DocVault.dir\Release\doc_parser.obj
-C:\Coding\Scanner troubleshoot\src\ai_extractor.cpp;C:\Coding\Scanner troubleshoot\build\DocVault.dir\Release\ai_extractor.obj
-C:\Coding\Scanner troubleshoot\src\indexer.cpp;C:\Coding\Scanner troubleshoot\build\DocVault.dir\Release\indexer.obj
-C:\Coding\Scanner troubleshoot\src\settings_dialog.cpp;C:\Coding\Scanner troubleshoot\build\DocVault.dir\Release\settings_dialog.obj
-C:\Coding\Scanner troubleshoot\src\help_dialog.cpp;C:\Coding\Scanner troubleshoot\build\DocVault.dir\Release\help_dialog.obj
-C:\Coding\Scanner troubleshoot\src\main_window.cpp;C:\Coding\Scanner troubleshoot\build\DocVault.dir\Release\main_window.obj
+C:\Coding\PDF_Indexer\src\main.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\main.obj
+C:\Coding\PDF_Indexer\src\text_utils.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\text_utils.obj
+C:\Coding\PDF_Indexer\src\database.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\database.obj
+C:\Coding\PDF_Indexer\src\pdf_ocr.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\pdf_ocr.obj
+C:\Coding\PDF_Indexer\src\pdf_enhance.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\pdf_enhance.obj
+C:\Coding\PDF_Indexer\src\pdf_tools.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\pdf_tools.obj
+C:\Coding\PDF_Indexer\src\pdf_text_editor.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\pdf_text_editor.obj
+C:\Coding\PDF_Indexer\src\mobile_scanner.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\mobile_scanner.obj
+C:\Coding\PDF_Indexer\src\pdf_tools_dialog.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\pdf_tools_dialog.obj
+C:\Coding\PDF_Indexer\src\doc_parser.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\doc_parser.obj
+C:\Coding\PDF_Indexer\src\ai_extractor.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\ai_extractor.obj
+C:\Coding\PDF_Indexer\src\indexer.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\indexer.obj
+C:\Coding\PDF_Indexer\src\settings_dialog.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\settings_dialog.obj
+C:\Coding\PDF_Indexer\src\help_dialog.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\help_dialog.obj
+C:\Coding\PDF_Indexer\src\main_window.cpp;C:\Coding\PDF_Indexer\build\DocVault.dir\Release\main_window.obj

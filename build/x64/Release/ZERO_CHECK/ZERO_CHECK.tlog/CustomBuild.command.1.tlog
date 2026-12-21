@@ -1,6 +1,6 @@
-^C:\CODING\SCANNER TROUBLESHOOT\BUILD\CMAKEFILES\BE767550F87592BB96284E024A65B6E3\GENERATE.STAMP.RULE
+^C:\CODING\PDF_INDEXER\BUILD\CMAKEFILES\1AC98E88165F18F5CF565EE15327646F\GENERATE.STAMP.RULE
 setlocal
-"C:\Program Files\CMake\bin\cmake.exe" "-SC:/Coding/Scanner troubleshoot" "-BC:/Coding/Scanner troubleshoot/build" --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file "C:/Coding/Scanner troubleshoot/build/DocVault.sln"
+"C:\Program Files\CMake\bin\cmake.exe" -SC:/Coding/PDF_Indexer -BC:/Coding/PDF_Indexer/build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file C:/Coding/PDF_Indexer/build/DocVault.sln
 if %errorlevel% neq 0 goto :cmEnd
 :cmEnd
 endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone

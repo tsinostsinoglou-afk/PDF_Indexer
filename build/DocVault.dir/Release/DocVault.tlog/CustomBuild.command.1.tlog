@@ -1,6 +1,6 @@
-^C:\CODING\SCANNER TROUBLESHOOT\CMAKELISTS.TXT
+^C:\CODING\PDF_INDEXER\CMAKELISTS.TXT
 setlocal
-"C:\Program Files\CMake\bin\cmake.exe" "-SC:/Coding/Scanner troubleshoot" "-BC:/Coding/Scanner troubleshoot/build" --check-stamp-file "C:/Coding/Scanner troubleshoot/build/CMakeFiles/generate.stamp"
+"C:\Program Files\CMake\bin\cmake.exe" -SC:/Coding/PDF_Indexer -BC:/Coding/PDF_Indexer/build --check-stamp-file C:/Coding/PDF_Indexer/build/CMakeFiles/generate.stamp
 if %errorlevel% neq 0 goto :cmEnd
 :cmEnd
 endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone

@@ -21,31 +21,44 @@ namespace fs = std::filesystem;
 namespace {
 
 enum ToolBtnId {
+    // Group 1: Scanner, OCR & Images
     ID_T_SEARCHABLE = 4001,
     ID_T_AUTOROTATE,
     ID_T_BLANK_PAGES,
     ID_T_MULTI_RECEIPT,
     ID_T_ENHANCE_SCAN,
     ID_T_PHONE_SCAN,
+    ID_T_IMG_TO_PDF,
+    ID_T_PDF_TO_IMG,
+    ID_T_CROP_MARGINS,
 
+    // Group 2: Merge, Split & Page Layout
     ID_T_MERGE,
+    ID_T_DUPLEX_MERGE,
     ID_T_SPLIT,
-    ID_T_COMPRESS,
-    ID_T_EXPORT_ALL_CSV,
-    ID_T_EXPORT_DOC_CSV,
+    ID_T_SPLIT_HALF,
+    ID_T_ORGANIZE,
+    ID_T_STANDARDIZE,
+    ID_T_NUP,
+    ID_T_PAGE_NUMBERS,
     ID_T_COMPARE_PDFS,
 
+    // Group 3: Optimize, Security & Export
+    ID_T_COMPRESS,
     ID_T_REDACT,
     ID_T_WATERMARK,
     ID_T_PROTECT,
     ID_T_UNLOCK,
+    ID_T_FLATTEN_STRIP,
     ID_T_REPAIR,
+    ID_T_EXPORT_ALL_CSV,
+    ID_T_EXPORT_DOC_CSV,
 
     ID_T_CLOSE
 };
 
 // -----------------------------------------------------------------------------
-// Reusable lightweight modal input prompt (1 text box + optional checkbox/combo)
+// Reusable lightweight modal input prompt (up to 2 text boxes, 2 combos, 3 checkboxes)
 // -----------------------------------------------------------------------------
 struct PromptState {
     HFONT font = nullptr;
@@ -54,23 +67,47 @@ struct PromptState {
     std::wstring default1;
     bool is_password = false;
 
-    bool show_checkbox = false;
-    std::wstring check_label;
-    bool check_default = false;
+    std::wstring label2;
+    std::wstring default2;
+    bool is_password2 = false;
 
     std::vector<std::wstring> combo_items;
     std::wstring combo_label;
     int combo_default = 0;
 
+    std::vector<std::wstring> combo2_items;
+    std::wstring combo2_label;
+    int combo2_default = 0;
+
+    bool show_checkbox = false;
+    std::wstring check_label;
+    bool check_default = false;
+
+    bool show_checkbox2 = false;
+    std::wstring check2_label;
+    bool check2_default = false;
+
+    bool show_checkbox3 = false;
+    std::wstring check3_label;
+    bool check3_default = false;
+
     std::wstring out_text;
+    std::wstring out_text2;
     bool out_checked = false;
+    bool out_checked2 = false;
+    bool out_checked3 = false;
     int out_combo = 0;
+    int out_combo2 = 0;
     bool accepted = false;
     bool done = false;
 
     HWND hEdit = nullptr;
+    HWND hEdit2 = nullptr;
     HWND hCheck = nullptr;
+    HWND hCheck2 = nullptr;
+    HWND hCheck3 = nullptr;
     HWND hCombo = nullptr;
+    HWND hCombo2 = nullptr;
 };
 
 LRESULT CALLBACK prompt_dlg_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -92,29 +129,55 @@ LRESULT CALLBACK prompt_dlg_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
             int y = 14;
             if (!st->label1.empty()) {
-                make(L"STATIC", st->label1.c_str(), 0, 0, 16, y, 428, 20, 0);
+                make(L"STATIC", st->label1.c_str(), 0, 0, 16, y, 470, 20, 0);
                 y += 22;
                 DWORD estyle = ES_AUTOHSCROLL | WS_TABSTOP | (st->is_password ? ES_PASSWORD : 0);
-                st->hEdit = make(L"EDIT", st->default1.c_str(), estyle, WS_EX_CLIENTEDGE, 16, y, 428, 25, 101);
+                st->hEdit = make(L"EDIT", st->default1.c_str(), estyle, WS_EX_CLIENTEDGE, 16, y, 470, 25, 101);
+                y += 34;
+            }
+            if (!st->label2.empty()) {
+                make(L"STATIC", st->label2.c_str(), 0, 0, 16, y, 470, 20, 0);
+                y += 22;
+                DWORD estyle = ES_AUTOHSCROLL | WS_TABSTOP | (st->is_password2 ? ES_PASSWORD : 0);
+                st->hEdit2 = make(L"EDIT", st->default2.c_str(), estyle, WS_EX_CLIENTEDGE, 16, y, 470, 25, 104);
                 y += 34;
             }
             if (!st->combo_items.empty()) {
-                make(L"STATIC", st->combo_label.c_str(), 0, 0, 16, y, 160, 22, 0);
-                st->hCombo = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 180, y - 2, 264, 130, 102);
+                make(L"STATIC", st->combo_label.c_str(), 0, 0, 16, y, 145, 22, 0);
+                st->hCombo = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 165, y - 2, 321, 180, 102);
                 for (const auto& it : st->combo_items) {
                     SendMessageW(st->hCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(it.c_str()));
                 }
                 SendMessageW(st->hCombo, CB_SETCURSEL, st->combo_default, 0);
                 y += 32;
             }
+            if (!st->combo2_items.empty()) {
+                make(L"STATIC", st->combo2_label.c_str(), 0, 0, 16, y, 145, 22, 0);
+                st->hCombo2 = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 165, y - 2, 321, 180, 105);
+                for (const auto& it : st->combo2_items) {
+                    SendMessageW(st->hCombo2, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(it.c_str()));
+                }
+                SendMessageW(st->hCombo2, CB_SETCURSEL, st->combo2_default, 0);
+                y += 32;
+            }
             if (st->show_checkbox) {
-                st->hCheck = make(L"BUTTON", st->check_label.c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 428, 22, 103);
+                st->hCheck = make(L"BUTTON", st->check_label.c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 470, 22, 103);
                 SendMessageW(st->hCheck, BM_SETCHECK, st->check_default ? BST_CHECKED : BST_UNCHECKED, 0);
-                y += 30;
+                y += 28;
+            }
+            if (st->show_checkbox2) {
+                st->hCheck2 = make(L"BUTTON", st->check2_label.c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 470, 22, 106);
+                SendMessageW(st->hCheck2, BM_SETCHECK, st->check2_default ? BST_CHECKED : BST_UNCHECKED, 0);
+                y += 28;
+            }
+            if (st->show_checkbox3) {
+                st->hCheck3 = make(L"BUTTON", st->check3_label.c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 470, 22, 107);
+                SendMessageW(st->hCheck3, BM_SETCHECK, st->check3_default ? BST_CHECKED : BST_UNCHECKED, 0);
+                y += 28;
             }
 
-            make(L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 266, y + 6, 86, 28, IDOK);
-            make(L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, 0, 358, y + 6, 86, 28, IDCANCEL);
+            make(L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 308, y + 6, 86, 28, IDOK);
+            make(L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, 0, 400, y + 6, 86, 28, IDCANCEL);
 
             if (st->hEdit) {
                 SetFocus(st->hEdit);
@@ -127,14 +190,21 @@ LRESULT CALLBACK prompt_dlg_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             int id = LOWORD(wParam);
             int code = HIWORD(wParam);
             if (id == IDOK && code == BN_CLICKED) {
-                if (st->hEdit) {
-                    int len = GetWindowTextLengthW(st->hEdit);
-                    st->out_text.assign(static_cast<size_t>(len > 0 ? len : 0) + 1, L'\0');
-                    if (len > 0) GetWindowTextW(st->hEdit, st->out_text.data(), len + 1);
-                    st->out_text.resize(static_cast<size_t>(len > 0 ? len : 0));
-                }
+                auto read_edit = [](HWND he) -> std::wstring {
+                    if (!he) return {};
+                    int len = GetWindowTextLengthW(he);
+                    std::wstring s(static_cast<size_t>(len > 0 ? len : 0) + 1, L'\0');
+                    if (len > 0) GetWindowTextW(he, s.data(), len + 1);
+                    s.resize(static_cast<size_t>(len > 0 ? len : 0));
+                    return s;
+                };
+                if (st->hEdit) st->out_text = read_edit(st->hEdit);
+                if (st->hEdit2) st->out_text2 = read_edit(st->hEdit2);
                 if (st->hCheck) st->out_checked = (SendMessageW(st->hCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                if (st->hCheck2) st->out_checked2 = (SendMessageW(st->hCheck2, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                if (st->hCheck3) st->out_checked3 = (SendMessageW(st->hCheck3, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 if (st->hCombo) st->out_combo = static_cast<int>(SendMessageW(st->hCombo, CB_GETCURSEL, 0, 0));
+                if (st->hCombo2) st->out_combo2 = static_cast<int>(SendMessageW(st->hCombo2, CB_GETCURSEL, 0, 0));
                 st->accepted = true;
                 st->done = true;
                 DestroyWindow(hwnd);
@@ -172,9 +242,13 @@ bool run_prompt_dialog(HWND parent, HINSTANCE hInst, PromptState& st) {
 
     int h = 104;
     if (!st.label1.empty()) h += 56;
+    if (!st.label2.empty()) h += 56;
     if (!st.combo_items.empty()) h += 34;
-    if (st.show_checkbox) h += 30;
-    int w = 474;
+    if (!st.combo2_items.empty()) h += 34;
+    if (st.show_checkbox) h += 28;
+    if (st.show_checkbox2) h += 28;
+    if (st.show_checkbox3) h += 28;
+    int w = 516;
 
     RECT pr{};
     GetWindowRect(parent, &pr);
@@ -206,7 +280,7 @@ bool run_prompt_dialog(HWND parent, HINSTANCE hInst, PromptState& st) {
 // -----------------------------------------------------------------------------
 // Win32 file/folder picker helpers
 // -----------------------------------------------------------------------------
-bool pick_single_pdf(HWND owner, std::wstring& out_path) {
+bool pick_single_pdf(HWND owner, std::wstring& out_path, const wchar_t* title = nullptr) {
     wchar_t buf[MAX_PATH]{};
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -214,12 +288,59 @@ bool pick_single_pdf(HWND owner, std::wstring& out_path) {
     ofn.lpstrFilter = L"PDF Files (*.pdf)\0*.pdf\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile = buf;
     ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = title;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     if (GetOpenFileNameW(&ofn)) {
         out_path = buf;
         return true;
     }
     return false;
+}
+
+bool pick_single_image(HWND owner, std::wstring& out_path) {
+    wchar_t buf[MAX_PATH]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"Image Files (*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"Select Logo / Stamp / Signature Image";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (GetOpenFileNameW(&ofn)) {
+        out_path = buf;
+        return true;
+    }
+    return false;
+}
+
+bool pick_multiple_images(HWND owner, std::vector<std::wstring>& out_paths) {
+    out_paths.clear();
+    std::vector<wchar_t> buf(32768, L'\0');
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"Images & Multi-Page TIFF (*.tif;*.tiff;*.jpg;*.jpeg;*.png;*.bmp;*.webp)\0*.tif;*.tiff;*.jpg;*.jpeg;*.png;*.bmp;*.webp\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = static_cast<DWORD>(buf.size());
+    ofn.lpstrTitle = L"Select TIFF / Image files to convert to PDF";
+    ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&ofn)) return false;
+
+    const wchar_t* p = buf.data();
+    std::wstring first = p;
+    p += first.size() + 1;
+    if (*p == L'\0') {
+        out_paths.push_back(first);
+    } else {
+        fs::path dir(first);
+        while (*p != L'\0') {
+            std::wstring fn = p;
+            out_paths.push_back((dir / fn).wstring());
+            p += fn.size() + 1;
+        }
+    }
+    return !out_paths.empty();
 }
 
 bool pick_multiple_pdfs(HWND owner, std::vector<std::wstring>& out_paths) {
@@ -343,36 +464,46 @@ LRESULT CALLBACK tools_hub_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             std::wstring target_lbl = st->selected_doc
                 ? (L"Selected PDF: " + utf8_to_wide(st->selected_doc->file_name))
                 : L"Selected PDF: (None — tools will prompt you to choose a PDF)";
-            make(L"STATIC", target_lbl.c_str(), SS_PATHELLIPSIS, 0, 16, 12, 560, 20, 0);
+            make(L"STATIC", target_lbl.c_str(), SS_PATHELLIPSIS, 0, 16, 10, 596, 20, 0);
 
-            // Group 1: Scanner & OCR Enhancements
-            make(L"BUTTON", L"Scanner & OCR Tools (Native C++ / PaddleOCR)", BS_GROUPBOX, 0, 14, 38, 564, 108, 0);
-            make(L"BUTTON", L"Make Searchable PDF", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 64, 170, 30, ID_T_SEARCHABLE);
-            make(L"BUTTON", L"Auto-Rotate & Fix PDF", BS_PUSHBUTTON | WS_TABSTOP, 0, 210, 64, 170, 30, ID_T_AUTOROTATE);
-            make(L"BUTTON", L"Remove Blank Pages", BS_PUSHBUTTON | WS_TABSTOP, 0, 392, 64, 170, 30, ID_T_BLANK_PAGES);
-            make(L"BUTTON", L"Extract Multi-Receipts", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 104, 170, 30, ID_T_MULTI_RECEIPT);
-            make(L"BUTTON", L"Enhance Scan (Clean)...", BS_PUSHBUTTON | WS_TABSTOP, 0, 210, 104, 170, 30, ID_T_ENHANCE_SCAN);
-            make(L"BUTTON", L"Phone Scanner (Wi-Fi QR)...", BS_PUSHBUTTON | WS_TABSTOP, 0, 392, 104, 170, 30, ID_T_PHONE_SCAN);
+            // Group 1: Scanner, OCR & Images (3x3 = 9 tools)
+            make(L"BUTTON", L"Scanner, OCR (All Engines) & Images", BS_GROUPBOX, 0, 14, 34, 598, 142, 0);
+            make(L"BUTTON", L"Make Searchable PDF...", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 58, 182, 30, ID_T_SEARCHABLE);
+            make(L"BUTTON", L"Auto-Rotate & Fix PDF", BS_PUSHBUTTON | WS_TABSTOP, 0, 222, 58, 182, 30, ID_T_AUTOROTATE);
+            make(L"BUTTON", L"Remove Blank Pages", BS_PUSHBUTTON | WS_TABSTOP, 0, 416, 58, 182, 30, ID_T_BLANK_PAGES);
+            make(L"BUTTON", L"Extract Multi-Receipts", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 96, 182, 30, ID_T_MULTI_RECEIPT);
+            make(L"BUTTON", L"Enhance Scan (Clean)...", BS_PUSHBUTTON | WS_TABSTOP, 0, 222, 96, 182, 30, ID_T_ENHANCE_SCAN);
+            make(L"BUTTON", L"Phone Scanner (Wi-Fi QR)...", BS_PUSHBUTTON | WS_TABSTOP, 0, 416, 96, 182, 30, ID_T_PHONE_SCAN);
+            make(L"BUTTON", L"TIFF / Images -> PDF...", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 134, 182, 30, ID_T_IMG_TO_PDF);
+            make(L"BUTTON", L"Export PDF -> PNG/JPG...", BS_PUSHBUTTON | WS_TABSTOP, 0, 222, 134, 182, 30, ID_T_PDF_TO_IMG);
+            make(L"BUTTON", L"Crop Margins (mm)...", BS_PUSHBUTTON | WS_TABSTOP, 0, 416, 134, 182, 30, ID_T_CROP_MARGINS);
 
-            // Group 2: Organize, Optimize & Export
-            make(L"BUTTON", L"Organize, Compress & Export (Excel / CSV)", BS_GROUPBOX, 0, 14, 156, 564, 108, 0);
-            make(L"BUTTON", L"Merge PDFs...", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 182, 170, 30, ID_T_MERGE);
-            make(L"BUTTON", L"Split / Auto-Split PDF...", BS_PUSHBUTTON | WS_TABSTOP, 0, 210, 182, 170, 30, ID_T_SPLIT);
-            make(L"BUTTON", L"Compress PDF...", BS_PUSHBUTTON | WS_TABSTOP, 0, 392, 182, 170, 30, ID_T_COMPRESS);
-            make(L"BUTTON", L"Export Results CSV", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 222, 170, 30, ID_T_EXPORT_ALL_CSV);
-            make(L"BUTTON", L"Export Table CSV", BS_PUSHBUTTON | WS_TABSTOP, 0, 210, 222, 170, 30, ID_T_EXPORT_DOC_CSV);
-            make(L"BUTTON", L"Compare Two PDFs...", BS_PUSHBUTTON | WS_TABSTOP, 0, 392, 222, 170, 30, ID_T_COMPARE_PDFS);
+            // Group 2: Merge, Split & Page Layout (3x3 = 9 tools)
+            make(L"BUTTON", L"Merge, Split & Page Layout (Lossless Vector PDFium)", BS_GROUPBOX, 0, 14, 184, 598, 142, 0);
+            make(L"BUTTON", L"Merge PDFs...", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 208, 182, 30, ID_T_MERGE);
+            make(L"BUTTON", L"Duplex / Alternate Merge...", BS_PUSHBUTTON | WS_TABSTOP, 0, 222, 208, 182, 30, ID_T_DUPLEX_MERGE);
+            make(L"BUTTON", L"Split / Auto-Split PDF...", BS_PUSHBUTTON | WS_TABSTOP, 0, 416, 208, 182, 30, ID_T_SPLIT);
+            make(L"BUTTON", L"Split Pages in Half...", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 246, 182, 30, ID_T_SPLIT_HALF);
+            make(L"BUTTON", L"Reverse / Reorder / Delete...", BS_PUSHBUTTON | WS_TABSTOP, 0, 222, 246, 182, 30, ID_T_ORGANIZE);
+            make(L"BUTTON", L"Standardize Size (A4)...", BS_PUSHBUTTON | WS_TABSTOP, 0, 416, 246, 182, 30, ID_T_STANDARDIZE);
+            make(L"BUTTON", L"N-Up (2/4/6/9 per Sheet)...", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 284, 182, 30, ID_T_NUP);
+            make(L"BUTTON", L"Page Numbers / Header...", BS_PUSHBUTTON | WS_TABSTOP, 0, 222, 284, 182, 30, ID_T_PAGE_NUMBERS);
+            make(L"BUTTON", L"Compare Two PDFs...", BS_PUSHBUTTON | WS_TABSTOP, 0, 416, 284, 182, 30, ID_T_COMPARE_PDFS);
 
-            // Group 3: Security & Cleanup
-            make(L"BUTTON", L"Security & Cleanup (Native PDFium + BCrypt)", BS_GROUPBOX, 0, 14, 274, 564, 108, 0);
-            make(L"BUTTON", L"Redact Sensitive Text...", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 300, 170, 30, ID_T_REDACT);
-            make(L"BUTTON", L"Watermark / Stamp...", BS_PUSHBUTTON | WS_TABSTOP, 0, 210, 300, 170, 30, ID_T_WATERMARK);
-            make(L"BUTTON", L"Repair Damaged PDF", BS_PUSHBUTTON | WS_TABSTOP, 0, 392, 300, 170, 30, ID_T_REPAIR);
-            make(L"BUTTON", L"Add Password (Protect)...", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 340, 260, 30, ID_T_PROTECT);
-            make(L"BUTTON", L"Remove Password (Unlock)...", BS_PUSHBUTTON | WS_TABSTOP, 0, 302, 340, 260, 30, ID_T_UNLOCK);
+            // Group 3: Optimize, Security & Export (3x3 = 9 tools)
+            make(L"BUTTON", L"Optimize, Security & Export (Native PDFium + BCrypt)", BS_GROUPBOX, 0, 14, 334, 598, 142, 0);
+            make(L"BUTTON", L"Compress PDF (Smart)...", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 358, 182, 30, ID_T_COMPRESS);
+            make(L"BUTTON", L"Redact Sensitive Text...", BS_PUSHBUTTON | WS_TABSTOP, 0, 222, 358, 182, 30, ID_T_REDACT);
+            make(L"BUTTON", L"Watermark / Logo Stamp...", BS_PUSHBUTTON | WS_TABSTOP, 0, 416, 358, 182, 30, ID_T_WATERMARK);
+            make(L"BUTTON", L"Protect (Pwd & Perms)...", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 396, 182, 30, ID_T_PROTECT);
+            make(L"BUTTON", L"Remove Password (Unlock)...", BS_PUSHBUTTON | WS_TABSTOP, 0, 222, 396, 182, 30, ID_T_UNLOCK);
+            make(L"BUTTON", L"Flatten / Strip Annots...", BS_PUSHBUTTON | WS_TABSTOP, 0, 416, 396, 182, 30, ID_T_FLATTEN_STRIP);
+            make(L"BUTTON", L"Repair Damaged PDF", BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 434, 182, 30, ID_T_REPAIR);
+            make(L"BUTTON", L"Export Results CSV", BS_PUSHBUTTON | WS_TABSTOP, 0, 222, 434, 182, 30, ID_T_EXPORT_ALL_CSV);
+            make(L"BUTTON", L"Export Table CSV", BS_PUSHBUTTON | WS_TABSTOP, 0, 416, 434, 182, 30, ID_T_EXPORT_DOC_CSV);
 
-            st->lbl_status = make(L"STATIC", L"All tools run 100% locally & natively — zero cloud upload.", SS_PATHELLIPSIS, 0, 16, 394, 456, 22, 0);
-            make(L"BUTTON", L"Close", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 486, 390, 90, 28, ID_T_CLOSE);
+            st->lbl_status = make(L"STATIC", L"All 27 tools run 100% locally & natively — zero cloud upload.", SS_PATHELLIPSIS, 0, 16, 490, 490, 22, 0);
+            make(L"BUTTON", L"Close", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 520, 486, 92, 28, ID_T_CLOSE);
             return 0;
         }
 
@@ -399,18 +530,53 @@ LRESULT CALLBACK tools_hub_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (id == ID_T_SEARCHABLE) {
                 std::wstring in_pdf = get_target_pdf(hwnd, st);
                 if (in_pdf.empty()) return 0;
+
+                PromptState ps;
+                ps.font = st->font;
+                ps.title = L"Make Searchable PDF (Choose OCR Method)";
+                ps.combo_label = L"OCR Method:";
+                ps.combo_items = {
+                    L"Tesseract OCR (Word-Level Greek TSV — Crisp Printed Greek)",
+                    L"PaddleOCR (PP-OCRv5 Neural GPU/CPU — Receipts & Photos)",
+                    L"Windows Built-in OCR (Instant Native OS Word-Level)",
+                    L"Hybrid Best-of-Both (Auto-Compare PaddleOCR + Tesseract)"
+                };
+                int def_eng = static_cast<int>(st->settings->ocr_engine);
+                ps.combo_default = (def_eng >= 0 && def_eng <= 3) ? def_eng : 0;
+
+                ps.combo2_label = L"OCR Resolution:";
+                ps.combo2_items = { L"Standard (220 DPI — Faster)", L"High (288 DPI — Recommended for Greek)", L"Ultra (350 DPI — Small Print)" };
+                ps.combo2_default = 1;
+
+                ps.show_checkbox = true;
+                ps.check_label = L"Binarize scan (Sauvola contrast — great for Tesseract on clean scans)";
+                ps.check_default = (ps.combo_default == 0);
+
+                ps.show_checkbox2 = true;
+                ps.check2_label = L"Force Re-OCR even if PDF already has an embedded text layer";
+                ps.check2_default = false;
+                if (!run_prompt_dialog(hwnd, st->hInst, ps)) return 0;
+
                 std::wstring out_pdf;
                 if (!pick_save_file(hwnd, L"PDF Files (*.pdf)\0*.pdf\0", L"pdf", default_output_sibling(in_pdf, L"_searchable"), out_pdf)) return 0;
-                begin_wait(L"Running PaddleOCR & embedding invisible Greek/English text layer...");
+
+                SearchablePdfOptions opts;
+                opts.engine = static_cast<OcrEngine>((std::clamp)(ps.out_combo, 0, 3));
+                opts.dpi = (ps.out_combo2 == 0) ? 220 : ((ps.out_combo2 == 2) ? 350 : 288);
+                opts.binarize = ps.out_checked;
+                opts.force_reocr = ps.out_checked2;
+
+                std::wstring wait_msg = std::wstring(L"Running ") + ocr_engine_display_name(opts.engine) + L" & embedding invisible Unicode text...";
+                begin_wait(wait_msg.c_str());
                 int pages = 0; std::string err;
-                bool ok = make_searchable_pdf(in_pdf, out_pdf, *st->settings, no_cancel, pages, err);
+                bool ok = make_searchable_pdf(in_pdf, out_pdf, *st->settings, no_cancel, pages, err, &opts);
                 end_wait();
                 if (ok) {
                     st->outcome.did_action = true;
                     st->outcome.request_rescan = true;
-                    st->outcome.status_message = "Created searchable PDF (" + std::to_string(pages) + " scanned page(s) embedded).";
+                    st->outcome.status_message = "Created searchable PDF (" + std::to_string(pages) + " page(s) via " + ocr_engine_to_string(opts.engine) + ").";
                     SetWindowTextW(st->lbl_status, utf8_to_wide(st->outcome.status_message).c_str());
-                    MessageBoxW(hwnd, (utf8_to_wide(st->outcome.status_message) + L"\n\nSaved to:\n" + out_pdf).c_str(), L"Searchable PDF Ready", MB_OK | MB_ICONINFORMATION);
+                    MessageBoxW(hwnd, (utf8_to_wide(st->outcome.status_message) + L"\nOriginal PDF image & layout preserved untouched.\n\nSaved to:\n" + out_pdf).c_str(), L"Searchable PDF Ready", MB_OK | MB_ICONINFORMATION);
                 } else {
                     MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"Searchable PDF Error", MB_OK | MB_ICONERROR);
                 }
@@ -536,7 +702,7 @@ LRESULT CALLBACK tools_hub_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 PromptState ps;
                 ps.font = st->font;
                 ps.title = L"Split / Auto-Split PDF";
-                ps.label1 = L"Page ranges (e.g. 1-3, 4-5 or every:2 or blank = every page):";
+                ps.label1 = L"Ranges: 1-3, 4-5 | every:2 | odd | even | odd+even | blank = every page:";
                 ps.default1 = L"every:1";
                 ps.show_checkbox = true;
                 ps.check_label = L"Auto-split batch scan at blank separator pages (ignores range box)";
@@ -568,10 +734,16 @@ LRESULT CALLBACK tools_hub_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (in_pdf.empty()) return 0;
                 PromptState ps;
                 ps.font = st->font;
-                ps.title = L"Compress Scanned PDF";
-                ps.combo_label = L"Compression Level:";
-                ps.combo_items = { L"Light (180 DPI, high clarity)", L"Medium (150 DPI, balanced)", L"Strong (115 DPI, smallest size)" };
-                ps.combo_default = 1;
+                ps.title = L"Compress PDF (Smart Text-Preserving or Aggressive)";
+                ps.combo_label = L"Mode:";
+                ps.combo_items = {
+                    L"Smart (Recompress images only — keeps text & OCR intact!)",
+                    L"Aggressive (Rasterize full pages — smallest for pure scans)"
+                };
+                ps.combo_default = 0;
+                ps.combo2_label = L"Compression Level:";
+                ps.combo2_items = { L"Light (High clarity)", L"Medium (Balanced)", L"Strong (Smallest size)" };
+                ps.combo2_default = 1;
                 ps.show_checkbox = true;
                 ps.check_label = L"Convert to Grayscale (even smaller for B&W invoices/receipts)";
                 ps.check_default = false;
@@ -579,9 +751,10 @@ LRESULT CALLBACK tools_hub_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
                 std::wstring out_pdf;
                 if (!pick_save_file(hwnd, L"PDF Files (*.pdf)\0*.pdf\0", L"pdf", default_output_sibling(in_pdf, L"_compressed"), out_pdf)) return 0;
-                begin_wait(L"Compressing PDF via native PDFium + WIC JPEG...");
+                bool smart_mode = (ps.out_combo == 0);
+                begin_wait(smart_mode ? L"Smart-compressing embedded images (preserving text & OCR)..." : L"Compressing PDF via native PDFium + WIC JPEG...");
                 int64_t before_b = 0, after_b = 0; std::string err;
-                bool ok = compress_pdf(in_pdf, out_pdf, ps.out_combo + 1, ps.out_checked, before_b, after_b, err);
+                bool ok = compress_pdf(in_pdf, out_pdf, ps.out_combo2 + 1, ps.out_checked, before_b, after_b, err, smart_mode);
                 end_wait();
                 if (ok) {
                     double b_mb = before_b / (1024.0 * 1024.0);
@@ -759,20 +932,43 @@ LRESULT CALLBACK tools_hub_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (in_pdf.empty()) return 0;
                 PromptState ps;
                 ps.font = st->font;
-                ps.title = L"Add Watermark / Stamp";
-                ps.label1 = L"Watermark / Stamp text (supports Greek & English, e.g. PAID / ΕΞΟΦΛΗΘΗ):";
+                ps.title = L"Watermark / Logo / Signature Stamp";
+                ps.label1 = L"Text (for Text modes — Greek & English, e.g. PAID / ΕΞΟΦΛΗΘΗ):";
                 ps.default1 = L"CONFIDENTIAL";
-                ps.combo_label = L"Style:";
-                ps.combo_items = { L"Diagonal Translucent Watermark", L"Top-Right Red Corner Stamp" };
+                ps.combo_label = L"Watermark Type:";
+                ps.combo_items = {
+                    L"Text — Diagonal Translucent Watermark",
+                    L"Text — Top-Right Red Corner Stamp",
+                    L"Image / Logo PNG — Center Translucent (45 deg)",
+                    L"Image / Signature PNG — Bottom-Right Corner",
+                    L"Image / Company Stamp PNG — Top-Right Corner"
+                };
                 ps.combo_default = 0;
+                ps.combo2_label = L"Target Pages:";
+                ps.combo2_items = { L"All Pages", L"Page 1 Only (e.g. Signature / Cover Stamp)" };
+                ps.combo2_default = 0;
                 if (!run_prompt_dialog(hwnd, st->hInst, ps)) return 0;
+
+                std::wstring img_path;
+                bool is_image = (ps.out_combo >= 2);
+                if (is_image && !pick_single_image(hwnd, img_path)) return 0;
 
                 std::wstring out_pdf;
                 if (!pick_save_file(hwnd, L"PDF Files (*.pdf)\0*.pdf\0", L"pdf", default_output_sibling(in_pdf, L"_stamped"), out_pdf)) return 0;
-                begin_wait(L"Applying Unicode watermark / stamp...");
+                begin_wait(is_image ? L"Stamping PNG/JPG image watermark..." : L"Applying Unicode watermark / stamp...");
                 std::string err;
-                bool corner = (ps.out_combo == 1);
-                bool ok = watermark_pdf(in_pdf, out_pdf, wide_to_utf8(ps.out_text), corner, corner ? 220 : 95, err);
+                bool ok = false;
+                if (!is_image) {
+                    bool corner = (ps.out_combo == 1);
+                    ok = watermark_pdf(in_pdf, out_pdf, wide_to_utf8(ps.out_text), corner, corner ? 220 : 95, err);
+                } else {
+                    int pos = (ps.out_combo == 2) ? 0 : ((ps.out_combo == 3) ? 1 : 3);
+                    int alpha = (ps.out_combo == 2) ? 95 : 230;
+                    int scale_pct = (ps.out_combo == 2) ? 55 : 28;
+                    int angle = (ps.out_combo == 2) ? 45 : 0;
+                    int target_pg = (ps.out_combo2 == 1) ? 1 : 0;
+                    ok = watermark_pdf_image(in_pdf, out_pdf, img_path, pos, alpha, scale_pct, angle, target_pg, err);
+                }
                 end_wait();
                 if (ok) {
                     st->outcome.did_action = true;
@@ -791,22 +987,39 @@ LRESULT CALLBACK tools_hub_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (in_pdf.empty()) return 0;
                 PromptState ps;
                 ps.font = st->font;
-                ps.title = L"Protect PDF with Password";
-                ps.label1 = L"Enter password to encrypt this PDF (128-bit RC4 PDF standard):";
+                ps.title = L"Protect PDF (Password & Granular Permissions)";
+                ps.label1 = L"User Open Password (leave blank to only restrict permissions):";
                 ps.is_password = true;
+                ps.label2 = L"Owner Password (controls permissions; defaults to User password if blank):";
+                ps.is_password2 = true;
+                ps.show_checkbox = true;
+                ps.check_label = L"Allow Printing";
+                ps.check_default = true;
+                ps.show_checkbox2 = true;
+                ps.check2_label = L"Allow Copying Text & Images";
+                ps.check2_default = false;
+                ps.show_checkbox3 = true;
+                ps.check3_label = L"Allow Modifying / Annotating";
+                ps.check3_default = false;
                 if (!run_prompt_dialog(hwnd, st->hInst, ps)) return 0;
-                std::string pwd = wide_to_utf8(ps.out_text);
-                if (pwd.empty()) return 0;
+                std::string upwd = wide_to_utf8(ps.out_text);
+                std::string opwd = wide_to_utf8(ps.out_text2);
+                if (upwd.empty() && opwd.empty()) return 0;
+
+                uint32_t perms = 0;
+                if (ps.out_checked) perms |= PDF_PERM_PRINT;
+                if (ps.out_checked2) perms |= PDF_PERM_COPY;
+                if (ps.out_checked3) perms |= (PDF_PERM_MODIFY | PDF_PERM_ANNOTATE);
 
                 std::wstring out_pdf;
                 if (!pick_save_file(hwnd, L"PDF Files (*.pdf)\0*.pdf\0", L"pdf", default_output_sibling(in_pdf, L"_protected"), out_pdf)) return 0;
-                begin_wait(L"Encrypting PDF...");
+                begin_wait(L"Encrypting PDF (lossless 128-bit RC4 with permissions)...");
                 std::string err;
-                bool ok = protect_pdf_password(in_pdf, out_pdf, pwd, pwd, err);
+                bool ok = protect_pdf_password(in_pdf, out_pdf, upwd, opwd.empty() ? upwd : opwd, err, perms);
                 end_wait();
                 if (ok) {
                     st->outcome.did_action = true;
-                    st->outcome.status_message = "Encrypted PDF with password protection.";
+                    st->outcome.status_message = "Encrypted PDF with password & permission restrictions.";
                     SetWindowTextW(st->lbl_status, utf8_to_wide(st->outcome.status_message).c_str());
                     MessageBoxW(hwnd, (L"Password-protected PDF saved to:\n" + out_pdf).c_str(), L"Protection Complete", MB_OK | MB_ICONINFORMATION);
                 } else {
@@ -863,6 +1076,335 @@ LRESULT CALLBACK tools_hub_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 return 0;
             }
+
+            // =================================================================
+            // New BentoPDF-inspired native tools (#12 - #21)
+            // =================================================================
+            if (id == ID_T_DUPLEX_MERGE) {
+                std::wstring pdf_odd, pdf_even;
+                if (!pick_single_pdf(hwnd, pdf_odd, L"Step 1/2: Select ODD / Front Pages PDF")) return 0;
+                if (!pick_single_pdf(hwnd, pdf_even, L"Step 2/2: Select EVEN / Back Pages PDF")) return 0;
+                PromptState ps;
+                ps.font = st->font;
+                ps.title = L"Duplex / Alternate Merge";
+                ps.show_checkbox = true;
+                ps.check_label = L"Reverse 2nd PDF order (for single-sided ADF stacks scanned upside-down)";
+                ps.check_default = true;
+                if (!run_prompt_dialog(hwnd, st->hInst, ps)) return 0;
+
+                std::wstring out_pdf;
+                if (!pick_save_file(hwnd, L"PDF Files (*.pdf)\0*.pdf\0", L"pdf", default_output_sibling(pdf_odd, L"_duplex"), out_pdf)) return 0;
+                begin_wait(L"Interleaving front & back pages into duplex PDF...");
+                std::string err;
+                bool ok = alternate_merge_pdfs(pdf_odd, pdf_even, ps.out_checked, out_pdf, err);
+                end_wait();
+                if (ok) {
+                    st->outcome.did_action = true;
+                    st->outcome.request_rescan = true;
+                    st->outcome.status_message = "Duplex interleaved PDF created successfully.";
+                    SetWindowTextW(st->lbl_status, utf8_to_wide(st->outcome.status_message).c_str());
+                    MessageBoxW(hwnd, (L"Duplex PDF saved to:\n" + out_pdf).c_str(), L"Duplex Merge Complete", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"Duplex Merge Error", MB_OK | MB_ICONERROR);
+                }
+                return 0;
+            }
+
+            if (id == ID_T_SPLIT_HALF) {
+                std::wstring in_pdf = get_target_pdf(hwnd, st);
+                if (in_pdf.empty()) return 0;
+                PromptState ps;
+                ps.font = st->font;
+                ps.title = L"Split Pages in Half (Book / Spread Splitter)";
+                ps.combo_label = L"Split Direction:";
+                ps.combo_items = { L"Vertical (Left / Right halves — 2-page book scans)", L"Horizontal (Top / Bottom halves)" };
+                ps.combo_default = 0;
+                if (!run_prompt_dialog(hwnd, st->hInst, ps)) return 0;
+
+                std::wstring out_pdf;
+                if (!pick_save_file(hwnd, L"PDF Files (*.pdf)\0*.pdf\0", L"pdf", default_output_sibling(in_pdf, L"_halves"), out_pdf)) return 0;
+                begin_wait(L"Splitting pages in half losslessly...");
+                int created = 0; std::string err;
+                bool ok = split_pdf_in_half(in_pdf, out_pdf, ps.out_combo == 1, created, err);
+                end_wait();
+                if (ok) {
+                    st->outcome.did_action = true;
+                    st->outcome.request_rescan = true;
+                    st->outcome.status_message = "Split into " + std::to_string(created) + " half-pages.";
+                    SetWindowTextW(st->lbl_status, utf8_to_wide(st->outcome.status_message).c_str());
+                    MessageBoxW(hwnd, (utf8_to_wide(st->outcome.status_message) + L"\n\nSaved to:\n" + out_pdf).c_str(), L"Split in Half Complete", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"Split in Half Error", MB_OK | MB_ICONERROR);
+                }
+                return 0;
+            }
+
+            if (id == ID_T_ORGANIZE) {
+                std::wstring in_pdf = get_target_pdf(hwnd, st);
+                if (in_pdf.empty()) return 0;
+                PromptState ps;
+                ps.font = st->font;
+                ps.title = L"Reverse, Delete, Reorder or Insert Blank Page";
+                ps.label1 = L"Action: reverse | delete:2,4-6 | 3,1,1,2-5 (reorder/dup) | insert_blank:2";
+                ps.default1 = L"reverse";
+                if (!run_prompt_dialog(hwnd, st->hInst, ps)) return 0;
+
+                std::wstring out_pdf;
+                if (!pick_save_file(hwnd, L"PDF Files (*.pdf)\0*.pdf\0", L"pdf", default_output_sibling(in_pdf, L"_organized"), out_pdf)) return 0;
+                begin_wait(L"Organizing PDF pages...");
+                int final_pg = 0; std::string err;
+                bool ok = organize_pdf_pages(in_pdf, out_pdf, wide_to_utf8(ps.out_text), final_pg, err);
+                end_wait();
+                if (ok) {
+                    st->outcome.did_action = true;
+                    st->outcome.request_rescan = true;
+                    st->outcome.status_message = "Organized PDF (" + std::to_string(final_pg) + " page(s)).";
+                    SetWindowTextW(st->lbl_status, utf8_to_wide(st->outcome.status_message).c_str());
+                    MessageBoxW(hwnd, (utf8_to_wide(st->outcome.status_message) + L"\n\nSaved to:\n" + out_pdf).c_str(), L"Page Organize Complete", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"Page Organize Error", MB_OK | MB_ICONERROR);
+                }
+                return 0;
+            }
+
+            if (id == ID_T_STANDARDIZE) {
+                std::wstring in_pdf = get_target_pdf(hwnd, st);
+                if (in_pdf.empty()) return 0;
+                PromptState ps;
+                ps.font = st->font;
+                ps.title = L"Standardize Page Size (Lossless Vector)";
+                ps.combo_label = L"Target Size:";
+                ps.combo_items = { L"A4 Portrait (210 x 297 mm)", L"A4 Landscape (297 x 210 mm)", L"US Letter Portrait", L"US Letter Landscape" };
+                ps.combo_default = 0;
+                ps.show_checkbox = true;
+                ps.check_label = L"Fill page (unchecked = Fit entire page with margins, recommended)";
+                ps.check_default = false;
+                if (!run_prompt_dialog(hwnd, st->hInst, ps)) return 0;
+
+                std::wstring out_pdf;
+                if (!pick_save_file(hwnd, L"PDF Files (*.pdf)\0*.pdf\0", L"pdf", default_output_sibling(in_pdf, L"_A4"), out_pdf)) return 0;
+                begin_wait(L"Standardizing all page dimensions...");
+                std::string err;
+                bool ok = standardize_pdf_page_size(in_pdf, out_pdf, ps.out_combo, ps.out_checked, err);
+                end_wait();
+                if (ok) {
+                    st->outcome.did_action = true;
+                    st->outcome.request_rescan = true;
+                    st->outcome.status_message = "Standardized PDF page dimensions successfully.";
+                    SetWindowTextW(st->lbl_status, utf8_to_wide(st->outcome.status_message).c_str());
+                    MessageBoxW(hwnd, (L"Standardized PDF saved to:\n" + out_pdf).c_str(), L"Standardize Complete", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"Standardize Error", MB_OK | MB_ICONERROR);
+                }
+                return 0;
+            }
+
+            if (id == ID_T_NUP) {
+                std::wstring in_pdf = get_target_pdf(hwnd, st);
+                if (in_pdf.empty()) return 0;
+                PromptState ps;
+                ps.font = st->font;
+                ps.title = L"N-Up (Multiple Pages per A4 Sheet)";
+                ps.combo_label = L"Pages per Sheet:";
+                ps.combo_items = { L"2 pages per sheet", L"4 pages per sheet (2x2)", L"6 pages per sheet (2x3)", L"9 pages per sheet (3x3)" };
+                ps.combo_default = 0;
+                ps.show_checkbox = true;
+                ps.check_label = L"Landscape A4 output sheet";
+                ps.check_default = true;
+                if (!run_prompt_dialog(hwnd, st->hInst, ps)) return 0;
+
+                static const int kCounts[4] = { 2, 4, 6, 9 };
+                int pps = kCounts[(std::clamp)(ps.out_combo, 0, 3)];
+                std::wstring out_pdf;
+                if (!pick_save_file(hwnd, L"PDF Files (*.pdf)\0*.pdf\0", L"pdf", default_output_sibling(in_pdf, L"_nup"), out_pdf)) return 0;
+                begin_wait(L"Laying out N-Up PDF...");
+                std::string err;
+                bool ok = nup_pdf(in_pdf, out_pdf, pps, ps.out_checked, err);
+                end_wait();
+                if (ok) {
+                    st->outcome.did_action = true;
+                    st->outcome.request_rescan = true;
+                    st->outcome.status_message = "Created " + std::to_string(pps) + "-up PDF successfully.";
+                    SetWindowTextW(st->lbl_status, utf8_to_wide(st->outcome.status_message).c_str());
+                    MessageBoxW(hwnd, (L"N-Up PDF saved to:\n" + out_pdf).c_str(), L"N-Up Complete", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"N-Up Error", MB_OK | MB_ICONERROR);
+                }
+                return 0;
+            }
+
+            if (id == ID_T_CROP_MARGINS) {
+                std::wstring in_pdf = get_target_pdf(hwnd, st);
+                if (in_pdf.empty()) return 0;
+                PromptState ps;
+                ps.font = st->font;
+                ps.title = L"Crop PDF Margins (Lossless)";
+                ps.label1 = L"Margins to trim in mm — Left, Top, Right, Bottom (e.g. 10, 10, 10, 10):";
+                ps.default1 = L"10, 10, 10, 10";
+                if (!run_prompt_dialog(hwnd, st->hInst, ps)) return 0;
+
+                double m[4] = { 10, 10, 10, 10 };
+                {
+                    std::istringstream ss(wide_to_utf8(ps.out_text));
+                    std::string tok;
+                    int idx = 0;
+                    while (idx < 4 && std::getline(ss, tok, ',')) {
+                        try { m[idx] = std::stod(trim(tok)); } catch (...) {}
+                        ++idx;
+                    }
+                    if (idx == 1) m[1] = m[2] = m[3] = m[0];
+                }
+                std::wstring out_pdf;
+                if (!pick_save_file(hwnd, L"PDF Files (*.pdf)\0*.pdf\0", L"pdf", default_output_sibling(in_pdf, L"_cropped"), out_pdf)) return 0;
+                begin_wait(L"Cropping margins across all pages...");
+                std::string err;
+                bool ok = crop_pdf_margins(in_pdf, out_pdf, m[0], m[1], m[2], m[3], err);
+                end_wait();
+                if (ok) {
+                    st->outcome.did_action = true;
+                    st->outcome.request_rescan = true;
+                    st->outcome.status_message = "Cropped PDF margins successfully.";
+                    SetWindowTextW(st->lbl_status, utf8_to_wide(st->outcome.status_message).c_str());
+                    MessageBoxW(hwnd, (L"Cropped PDF saved to:\n" + out_pdf).c_str(), L"Crop Complete", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"Crop Error", MB_OK | MB_ICONERROR);
+                }
+                return 0;
+            }
+
+            if (id == ID_T_PAGE_NUMBERS) {
+                std::wstring in_pdf = get_target_pdf(hwnd, st);
+                if (in_pdf.empty()) return 0;
+                PromptState ps;
+                ps.font = st->font;
+                ps.title = L"Add Page Numbers, Header & Footer";
+                ps.label1 = L"Header text (optional — supports Greek & English):";
+                ps.label2 = L"Footer text (optional — e.g. Accounting Batch 2026):";
+                ps.combo_label = L"Page Number Pos:";
+                ps.combo_items = { L"Bottom-Center", L"Bottom-Right", L"Bottom-Left", L"Top-Right", L"Top-Center", L"None (Header/Footer only)" };
+                ps.combo_default = 0;
+                ps.show_checkbox = true;
+                ps.check_label = L"Use 'Page X / N' format (unchecked = plain number 1, 2, 3...)";
+                ps.check_default = true;
+                if (!run_prompt_dialog(hwnd, st->hInst, ps)) return 0;
+
+                std::wstring out_pdf;
+                if (!pick_save_file(hwnd, L"PDF Files (*.pdf)\0*.pdf\0", L"pdf", default_output_sibling(in_pdf, L"_numbered"), out_pdf)) return 0;
+                begin_wait(L"Stamping page numbers & header/footer...");
+                std::string err;
+                bool add_nums = (ps.out_combo < 5);
+                bool ok = add_page_numbers_header_footer_pdf(
+                    in_pdf, out_pdf, wide_to_utf8(ps.out_text), wide_to_utf8(ps.out_text2),
+                    add_nums, ps.out_checked, add_nums ? ps.out_combo : 0, 10, err);
+                end_wait();
+                if (ok) {
+                    st->outcome.did_action = true;
+                    st->outcome.request_rescan = true;
+                    st->outcome.status_message = "Added page numbers / header / footer.";
+                    SetWindowTextW(st->lbl_status, utf8_to_wide(st->outcome.status_message).c_str());
+                    MessageBoxW(hwnd, (L"Saved PDF to:\n" + out_pdf).c_str(), L"Page Numbers Complete", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"Page Numbers Error", MB_OK | MB_ICONERROR);
+                }
+                return 0;
+            }
+
+            if (id == ID_T_FLATTEN_STRIP) {
+                std::wstring in_pdf = get_target_pdf(hwnd, st);
+                if (in_pdf.empty()) return 0;
+                PromptState ps;
+                ps.font = st->font;
+                ps.title = L"Flatten Forms, Strip Annotations & Clean Metadata";
+                ps.show_checkbox = true;
+                ps.check_label = L"Flatten interactive form fields (lock filled values into page)";
+                ps.check_default = true;
+                ps.show_checkbox2 = true;
+                ps.check2_label = L"Strip annotations (comments, highlights, sticky notes, links)";
+                ps.check2_default = true;
+                ps.show_checkbox3 = true;
+                ps.check3_label = L"Sanitize / remove PDF metadata (Author, Creator, Producer)";
+                ps.check3_default = true;
+                if (!run_prompt_dialog(hwnd, st->hInst, ps)) return 0;
+
+                std::wstring out_pdf;
+                if (!pick_save_file(hwnd, L"PDF Files (*.pdf)\0*.pdf\0", L"pdf", default_output_sibling(in_pdf, L"_clean_flat"), out_pdf)) return 0;
+                begin_wait(L"Flattening forms & cleaning annotations/metadata...");
+                int removed = 0; std::string err;
+                bool ok = flatten_and_strip_pdf(in_pdf, out_pdf, ps.out_checked, ps.out_checked2, ps.out_checked3, removed, err);
+                end_wait();
+                if (ok) {
+                    st->outcome.did_action = true;
+                    st->outcome.request_rescan = true;
+                    st->outcome.status_message = "Flattened/cleaned PDF (" + std::to_string(removed) + " annotation(s) removed).";
+                    SetWindowTextW(st->lbl_status, utf8_to_wide(st->outcome.status_message).c_str());
+                    MessageBoxW(hwnd, (utf8_to_wide(st->outcome.status_message) + L"\n\nSaved to:\n" + out_pdf).c_str(), L"Cleanup Complete", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"Flatten / Clean Error", MB_OK | MB_ICONERROR);
+                }
+                return 0;
+            }
+
+            if (id == ID_T_IMG_TO_PDF) {
+                std::vector<std::wstring> inputs;
+                if (!pick_multiple_images(hwnd, inputs)) return 0;
+                PromptState ps;
+                ps.font = st->font;
+                ps.title = L"Convert TIFF / Images to PDF";
+                ps.show_checkbox = true;
+                ps.check_label = L"Auto-clean shadows & perspective-straighten photographed pages";
+                ps.check_default = false;
+                if (!run_prompt_dialog(hwnd, st->hInst, ps)) return 0;
+
+                std::wstring out_pdf;
+                std::wstring sug = (fs::path(inputs[0]).parent_path() / (fs::path(inputs[0]).stem().wstring() + L".pdf")).wstring();
+                if (!pick_save_file(hwnd, L"PDF Files (*.pdf)\0*.pdf\0", L"pdf", sug, out_pdf)) return 0;
+                begin_wait(L"Decoding TIFF/images via Windows WIC & building PDF...");
+                int added = 0; std::string err;
+                bool ok = convert_images_or_tiff_to_pdf(inputs, out_pdf, ps.out_checked, added, err);
+                end_wait();
+                if (ok) {
+                    st->outcome.did_action = true;
+                    st->outcome.request_rescan = true;
+                    st->outcome.status_message = "Converted " + std::to_string(added) + " image frame(s) into PDF.";
+                    SetWindowTextW(st->lbl_status, utf8_to_wide(st->outcome.status_message).c_str());
+                    MessageBoxW(hwnd, (utf8_to_wide(st->outcome.status_message) + L"\n\nSaved to:\n" + out_pdf).c_str(), L"Images to PDF Complete", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"Images to PDF Error", MB_OK | MB_ICONERROR);
+                }
+                return 0;
+            }
+
+            if (id == ID_T_PDF_TO_IMG) {
+                std::wstring in_pdf = get_target_pdf(hwnd, st);
+                if (in_pdf.empty()) return 0;
+                PromptState ps;
+                ps.font = st->font;
+                ps.title = L"Export PDF Pages to PNG / JPEG";
+                ps.combo_label = L"Image Format:";
+                ps.combo_items = { L"PNG (Lossless crisp text)", L"JPEG (Smaller file size)" };
+                ps.combo_default = 0;
+                ps.combo2_label = L"Resolution (DPI):";
+                ps.combo2_items = { L"150 DPI (Web / Email)", L"220 DPI (Balanced)", L"300 DPI (Print Quality)" };
+                ps.combo2_default = 1;
+                if (!run_prompt_dialog(hwnd, st->hInst, ps)) return 0;
+
+                std::wstring out_dir;
+                if (!pick_output_folder(hwnd, L"Select Folder for Exported Page Images", out_dir)) return 0;
+                int dpi = (ps.out_combo2 == 0) ? 150 : ((ps.out_combo2 == 2) ? 300 : 220);
+                begin_wait(L"Rendering PDF pages to images...");
+                std::vector<std::wstring> files; std::string err;
+                bool ok = export_pdf_to_images(in_pdf, out_dir, ps.out_combo == 0, dpi, files, err);
+                end_wait();
+                if (ok) {
+                    st->outcome.did_action = true;
+                    st->outcome.status_message = "Exported " + std::to_string(files.size()) + " page image(s).";
+                    SetWindowTextW(st->lbl_status, utf8_to_wide(st->outcome.status_message).c_str());
+                    MessageBoxW(hwnd, (utf8_to_wide(st->outcome.status_message) + L"\n\nFolder:\n" + out_dir).c_str(), L"Export Complete", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"Export Error", MB_OK | MB_ICONERROR);
+                }
+                return 0;
+            }
             break;
         }
 
@@ -910,8 +1452,8 @@ PdfToolsOutcome show_pdf_tools_dialog(
 
     RECT pr{};
     GetWindowRect(parent, &pr);
-    const int dlg_w = 608;
-    const int dlg_h = 468;
+    const int dlg_w = 642;
+    const int dlg_h = 560;
     int x = (std::max)(20, static_cast<int>(pr.left + ((pr.right - pr.left) - dlg_w) / 2));
     int y = (std::max)(20, static_cast<int>(pr.top + ((pr.bottom - pr.top) - dlg_h) / 2));
 

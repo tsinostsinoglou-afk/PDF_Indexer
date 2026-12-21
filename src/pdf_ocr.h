@@ -47,6 +47,10 @@ std::string detect_default_paddle_dir();
 std::string find_paddle_worker_script();
 bool verify_paddle_setup(const AppSettings& settings, std::string& out_error);
 
+// Windows Built-in OCR (WinRT Windows.Media.Ocr) helpers
+std::string list_windows_ocr_languages();
+bool verify_windows_ocr(const std::string& preferred_lang, std::string& out_error);
+
 // Cleanly terminates any running persistent PaddleOCR worker process
 void shutdown_paddle_worker();
 
@@ -72,6 +76,38 @@ bool paddle_ocr_image_boxes(
     const std::atomic<bool>& cancel_flag,
     std::vector<OcrTextBox>& out_boxes,
     int& out_rotated_deg,
+    std::string& out_error);
+
+// Runs Tesseract OCR with TSV output to obtain exact per-word bounding boxes (great for Greek alignment)
+bool tesseract_ocr_image_boxes(
+    const AppSettings& settings,
+    const std::wstring& image_path,
+    int img_w,
+    int img_h,
+    const std::atomic<bool>& cancel_flag,
+    std::vector<OcrTextBox>& out_boxes,
+    std::string& out_error);
+
+// Runs Windows Built-in OCR (Windows.Media.Ocr) to obtain native word-level bounding boxes
+bool windows_ocr_image_boxes(
+    const AppSettings& settings,
+    const std::wstring& image_path,
+    const std::atomic<bool>& cancel_flag,
+    std::vector<OcrTextBox>& out_boxes,
+    std::string& out_error);
+
+// Unified dispatcher supporting all 4 OCR methods (Tesseract, PaddleOCR, WindowsOcr, HybridBest)
+bool ocr_image_boxes_with_engine(
+    OcrEngine engine,
+    const AppSettings& settings,
+    const std::wstring& image_path,
+    int img_w,
+    int img_h,
+    bool detect_rotation,
+    const std::atomic<bool>& cancel_flag,
+    std::vector<OcrTextBox>& out_boxes,
+    int& out_rotated_deg,
+    std::string& out_engine_label,
     std::string& out_error);
 
 } // namespace docvault

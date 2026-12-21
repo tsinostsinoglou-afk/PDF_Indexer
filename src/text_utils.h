@@ -41,7 +41,11 @@ std::string base64_encode(const std::vector<uint8_t>& data);
 // Current local time as "YYYY-MM-DD HH:MM:SS"
 std::string current_timestamp_local();
 
-// Read entire file into bytes
+// Read entire file into bytes (supports local & long UNC network paths)
 bool read_file_bytes(const std::wstring& path, std::vector<uint8_t>& out);
+
+// Converts UNC (\\server\share\...) and long local paths (>240 chars) into Win32 extended-length
+// paths (\\?\UNC\server\share\... or \\?\C:\...) so Win32 APIs work reliably on SMB/network shares.
+std::wstring to_win32_long_path(const std::wstring& path);
 
 } // namespace docvault

@@ -1,3 +1,3 @@
-C:/Coding/Scanner troubleshoot/build/CMakeFiles/DocVault.dir
-C:/Coding/Scanner troubleshoot/build/CMakeFiles/ALL_BUILD.dir
-C:/Coding/Scanner troubleshoot/build/CMakeFiles/ZERO_CHECK.dir
+C:/Coding/PDF_Indexer/build/CMakeFiles/DocVault.dir
+C:/Coding/PDF_Indexer/build/CMakeFiles/ALL_BUILD.dir
+C:/Coding/PDF_Indexer/build/CMakeFiles/ZERO_CHECK.dir

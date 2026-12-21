@@ -393,7 +393,8 @@ std::string build_match_snippet(const std::string& raw_text, const std::string& 
 }
 
 bool compute_file_sha256(const std::wstring& file_path, std::string& out_hex, int64_t& out_size, int64_t& out_mtime) {
-    HANDLE hFile = CreateFileW(file_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    std::wstring lp = to_win32_long_path(file_path);
+    HANDLE hFile = CreateFileW(lp.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) return false;
 
@@ -494,20 +495,54 @@ std::string current_timestamp_local() {
     return buf;
 }
 
+std::wstring to_win32_long_path(const std::wstring& path) {
+    if (path.empty()) return {};
+    std::wstring p = path;
+    for (wchar_t& c : p) {
+        if (c == L'/') c = L'\\';
+    }
+    // Strip trailing backslashes except root (e.g. C:\ or \\server\share\)
+    while (p.size() > 3 && p.back() == L'\\') {
+        p.pop_back();
+    }
+    if (p.rfind(L"\\\\?\\", 0) == 0) {
+        return p;
+    }
+    if (p.rfind(L"\\\\", 0) == 0) {
+        // UNC network path: \\server\share\... -> \\?\UNC\server\share\...
+        return L"\\\\?\\UNC\\" + p.substr(2);
+    }
+    if (p.size() >= 240 && p.size() >= 3 && p[1] == L':' && p[2] == L'\\') {
+        return L"\\\\?\\" + p;
+    }
+    return p;
+}
+
 bool read_file_bytes(const std::wstring& path, std::vector<uint8_t>& out) {
-    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    out.clear();
+    std::wstring lp = to_win32_long_path(path);
+    HANDLE hFile = CreateFileW(lp.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(hFile, &sz) || sz.QuadPart < 0 || sz.QuadPart > 64 * 1024 * 1024) {
+    if (!GetFileSizeEx(hFile, &sz) || sz.QuadPart < 0 || sz.QuadPart > 256LL * 1024 * 1024) {
         CloseHandle(hFile);
         return false;
     }
     out.resize(static_cast<size_t>(sz.QuadPart));
-    DWORD read = 0;
-    bool ok = (sz.QuadPart == 0) || (ReadFile(hFile, out.data(), static_cast<DWORD>(sz.QuadPart), &read, nullptr) && read == static_cast<DWORD>(sz.QuadPart));
+    size_t total_read = 0;
+    while (total_read < out.size()) {
+        DWORD to_read = static_cast<DWORD>((std::min<size_t>)(out.size() - total_read, 4 * 1024 * 1024));
+        DWORD chunk = 0;
+        if (!ReadFile(hFile, out.data() + total_read, to_read, &chunk, nullptr) || chunk == 0) {
+            out.clear();
+            CloseHandle(hFile);
+            return false;
+        }
+        total_read += chunk;
+    }
     CloseHandle(hFile);
-    return ok;
+    return true;
 }
 
 } // namespace docvault

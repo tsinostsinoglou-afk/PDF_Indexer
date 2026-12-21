@@ -1,7 +1,7 @@
 {
 	"InstallScripts" : 
 	[
-		"C:/Coding/Scanner troubleshoot/build/cmake_install.cmake"
+		"C:/Coding/PDF_Indexer/build/cmake_install.cmake"
 	],
 	"Parallel" : false
 }

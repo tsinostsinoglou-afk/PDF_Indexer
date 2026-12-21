@@ -1,6 +1,7 @@
 #include "main_window.h"
 #include "help_dialog.h"
 #include "pdf_ocr.h"
+#include "pdf_text_editor.h"
 #include "pdf_tools.h"
 #include "pdf_tools_dialog.h"
 #include "settings_dialog.h"
@@ -9,10 +10,14 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <windowsx.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 
 namespace docvault {
 
@@ -38,6 +43,7 @@ enum CtrlId {
     ID_DTP_FROM,
     ID_DTP_TO,
     ID_BTN_CLEAR,
+    ID_BTN_CLEAR_LIST,
 
     ID_LV_RESULTS,
 
@@ -52,8 +58,13 @@ enum CtrlId {
     ID_EDT_DET_NOTES,
     ID_BTN_SAVE_META,
     ID_BTN_OPEN_PDF,
+    ID_BTN_EDIT_PDF,
     ID_BTN_SHOW_FOLDER,
     ID_BTN_REOCR,
+    ID_BTN_TOGGLE_VIEW,
+    ID_BTN_PREV_PAGE,
+    ID_BTN_NEXT_PAGE,
+    ID_PREVIEW_CANVAS,
     ID_EDT_DET_OCR,
 
     ID_PROGRESS,
@@ -68,7 +79,17 @@ enum CtrlId {
     ID_CTX_REOCR,
     ID_CTX_REOCR_AI,
     ID_CTX_COPY_PATH,
-    ID_CTX_DELETE
+    ID_CTX_DELETE,
+
+    // Quick Edit PDF popup menu IDs
+    ID_EDIT_TEXT_ON_PAGE = 3100,
+    ID_EDIT_ROT_CW = 3101,
+    ID_EDIT_ROT_CCW,
+    ID_EDIT_DEL_PAGE,
+    ID_EDIT_ALL_TOOLS,
+
+    // Global keyboard shortcut IDs
+    ID_ACCEL_UNDO = 3201
 };
 
 const wchar_t* kDocTypes[] = { L"Invoice", L"GRN", L"Tech Visit", L"Other" };
@@ -327,6 +348,7 @@ MainWindow::~MainWindow() {
     indexer_.wait();
     shutdown_paddle_worker();
     db_.close();
+    clear_pdf_preview();
     if (ui_font_) DeleteObject(ui_font_);
     if (bold_font_) DeleteObject(bold_font_);
     if (mono_font_) DeleteObject(mono_font_);
@@ -359,20 +381,33 @@ bool MainWindow::create(HINSTANCE hInstance, int nCmdShow) {
     }
 
     // Auto-detect PaddleOCR Python executable and PaddleOCR-main folder
-    // Always prefer local .venv-paddle if installed and saved path points to a system Python
+    // Always prefer local .venv-paddle if installed and saved path is missing or points to a system Python
     {
         std::string detected_py = detect_default_paddle_python();
         bool detected_is_venv = (detected_py.find(".venv-paddle") != std::string::npos);
         bool saved_is_venv = (settings_.paddle_python_path.find(".venv-paddle") != std::string::npos);
-        if (settings_.paddle_python_path.empty() || (detected_is_venv && !saved_is_venv)) {
+        std::error_code ec;
+        bool saved_py_exists = !settings_.paddle_python_path.empty() &&
+            std::filesystem::exists(utf8_to_wide(settings_.paddle_python_path), ec);
+        bool settings_changed = false;
+        if (!saved_py_exists || (detected_is_venv && !saved_is_venv)) {
             if (!detected_py.empty()) {
                 settings_.paddle_python_path = detected_py;
-                db_.save_settings(settings_);
+                settings_changed = true;
             }
         }
-    }
-    if (settings_.paddle_ocr_dir.empty()) {
-        settings_.paddle_ocr_dir = detect_default_paddle_dir();
+        bool saved_dir_exists = !settings_.paddle_ocr_dir.empty() &&
+            std::filesystem::exists(utf8_to_wide(settings_.paddle_ocr_dir), ec);
+        if (!saved_dir_exists) {
+            std::string detected_dir = detect_default_paddle_dir();
+            if (!detected_dir.empty()) {
+                settings_.paddle_ocr_dir = detected_dir;
+                settings_changed = true;
+            }
+        }
+        if (settings_changed) {
+            db_.save_settings(settings_);
+        }
     }
 
     WNDCLASSEXW wc{};
@@ -486,6 +521,7 @@ void MainWindow::init_controls() {
     lbl_to_   = make(L"STATIC", L"to", SS_CENTER | SS_CENTERIMAGE, 0, 0);
     dtp_to_   = make(DATETIMEPICK_CLASSW, L"", DTS_SHORTDATECENTURYFORMAT | WS_TABSTOP, 0, ID_DTP_TO);
     btn_clear_ = make(L"BUTTON", L"Clear", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_CLEAR);
+    btn_clear_list_ = make(L"BUTTON", L"Clear List", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_CLEAR_LIST);
 
     // Default From date = Jan 1 of current year, disabled until checkbox checked
     SYSTEMTIME st_now{};
@@ -523,8 +559,8 @@ void MainWindow::init_controls() {
         ListView_InsertColumn(lv_results_, i, &col);
     }
 
-    // Right Detail & Edit Pane
-    grp_detail_   = make(L"BUTTON", L"Document Details & OCR Text", BS_GROUPBOX, 0, 0);
+    // Right Detail & Live PDF Preview Pane
+    grp_detail_   = make(L"BUTTON", L"Document Details && Live PDF Preview", BS_GROUPBOX | WS_CLIPSIBLINGS, 0, 0);
     lbl_det_file_ = make(L"STATIC", L"(Select a document from the list)", SS_PATHELLIPSIS | SS_CENTERIMAGE, 0, 0);
     if (bold_font_) SendMessageW(lbl_det_file_, WM_SETFONT, reinterpret_cast<WPARAM>(bold_font_), TRUE);
 
@@ -559,13 +595,43 @@ void MainWindow::init_controls() {
 
     btn_save_meta_   = make(L"BUTTON", L"Save Edits", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_SAVE_META);
     btn_open_pdf_    = make(L"BUTTON", L"Open PDF", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_OPEN_PDF);
-    btn_show_folder_ = make(L"BUTTON", L"Show Folder", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_SHOW_FOLDER);
+    btn_edit_pdf_    = make(L"BUTTON", L"Edit PDF \u25BE", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_EDIT_PDF);
+    btn_show_folder_ = make(L"BUTTON", L"Folder", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_SHOW_FOLDER);
     btn_reocr_       = make(L"BUTTON", L"Re-OCR", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_REOCR);
+
+    // Visual PDF Preview bar + custom PDFium preview canvas
+    btn_toggle_view_  = make(L"BUTTON", L"Show OCR Text", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_TOGGLE_VIEW);
+    btn_prev_page_    = make(L"BUTTON", L"<", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_PREV_PAGE);
+    lbl_preview_page_ = make(L"STATIC", L"PDF Preview", SS_CENTER | SS_CENTERIMAGE, 0, 0);
+    btn_next_page_    = make(L"BUTTON", L">", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_BTN_NEXT_PAGE);
+
+    static bool s_preview_cls_reg = false;
+    const wchar_t* kPreviewCls = L"DocVaultPdfPreviewClass";
+    if (!s_preview_cls_reg) {
+        WNDCLASSEXW pwc{};
+        pwc.cbSize = sizeof(pwc);
+        pwc.style = CS_DBLCLKS;
+        pwc.lpfnWndProc = MainWindow::preview_canvas_proc;
+        pwc.hInstance = hInstance_;
+        pwc.hCursor = LoadCursorW(nullptr, IDC_HAND);
+        pwc.hbrBackground = nullptr;
+        pwc.lpszClassName = kPreviewCls;
+        RegisterClassExW(&pwc);
+        s_preview_cls_reg = true;
+    }
+    preview_canvas_ = CreateWindowExW(WS_EX_CLIENTEDGE, kPreviewCls, L"",
+                                      WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                                      0, 0, 100, 100, hwnd_,
+                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_PREVIEW_CANVAS)),
+                                      hInstance_, this);
+    SetWindowPos(grp_detail_, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
     lbl_det_ocr_ = make(L"STATIC", L"Extracted Text / Matching Pages (read-only):", SS_CENTERIMAGE, 0, 0);
     edt_det_ocr_ = make(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, WS_EX_CLIENTEDGE, ID_EDT_DET_OCR);
     SendMessageW(edt_det_ocr_, EM_SETLIMITTEXT, 512 * 1024, 0);
     if (mono_font_) SendMessageW(edt_det_ocr_, WM_SETFONT, reinterpret_cast<WPARAM>(mono_font_), TRUE);
+    ShowWindow(lbl_det_ocr_, SW_HIDE);
+    ShowWindow(edt_det_ocr_, SW_HIDE);
 
     // Bottom ProgressBar & StatusBar
     progress_bar_ = make(PROGRESS_CLASSW, L"", PBS_SMOOTH, 0, ID_PROGRESS);
@@ -616,8 +682,8 @@ void MainWindow::layout_controls(int W, int H) {
     // Row 2: Search & Filter Bar
     y += row_h + 8;
     int search_lbl_w = 50;
-    int filters_w = 38 + 4 + 100 + 10 + 84 + 4 + 102 + 22 + 102 + 8 + 60;
-    int search_edt_w = (std::max)(140, W - 2 * pad - search_lbl_w - 6 - filters_w - 10);
+    int filters_w = 38 + 4 + 100 + 10 + 84 + 4 + 102 + 22 + 102 + 8 + 52 + 5 + 70;
+    int search_edt_w = (std::max)(120, W - 2 * pad - search_lbl_w - 6 - filters_w - 10);
     x = pad;
     MoveWindow(lbl_search_, x, y, search_lbl_w, row_h, TRUE); x += search_lbl_w + 6;
     MoveWindow(edt_search_, x, y, search_edt_w, row_h, TRUE); x += search_edt_w + 10;
@@ -627,12 +693,13 @@ void MainWindow::layout_controls(int W, int H) {
     MoveWindow(dtp_from_, x, y, 102, row_h, TRUE); x += 102;
     MoveWindow(lbl_to_, x, y, 22, row_h, TRUE); x += 22;
     MoveWindow(dtp_to_, x, y, 102, row_h, TRUE); x += 102 + 8;
-    MoveWindow(btn_clear_, x, y, 60, row_h, TRUE);
+    MoveWindow(btn_clear_, x, y, 52, row_h, TRUE); x += 52 + 5;
+    MoveWindow(btn_clear_list_, x, y, 70, row_h, TRUE);
 
     // Main Split Area
     int main_y = y + row_h + 10;
     int main_h = (std::max)(120, prog_y - main_y - 8);
-    int det_w = (std::clamp)(W * 38 / 100, 360, 500);
+    int det_w = (std::clamp)(W * 42 / 100, 400, 580);
     int lv_w = (std::max)(250, W - 2 * pad - det_w - 10);
 
     MoveWindow(lv_results_, pad, main_y, lv_w, main_h, TRUE);
@@ -643,55 +710,70 @@ void MainWindow::layout_controls(int W, int H) {
 
     int ix = dx + 12;
     int iw = det_w - 24;
-    int dy = main_y + 22;
+    int dy = main_y + 20;
 
-    MoveWindow(lbl_det_file_, ix, dy, iw, 20, TRUE); dy += 24;
+    MoveWindow(lbl_det_file_, ix, dy, iw, 18, TRUE); dy += 21;
 
     // Inline File Name typing box + Rename + Auto-Name buttons
-    int rename_btn_w = 62;
-    int auto_btn_w = 44;
+    int rename_btn_w = 60;
+    int auto_btn_w = 42;
     MoveWindow(lbl_det_filename_,  ix, dy, 66, 22, TRUE);
-    MoveWindow(edt_det_filename_,  ix + 68, dy, iw - 68 - rename_btn_w - auto_btn_w - 10, 23, TRUE);
-    MoveWindow(btn_rename_file_,   ix + iw - rename_btn_w - auto_btn_w - 4, dy - 1, rename_btn_w, 25, TRUE);
-    MoveWindow(btn_autoname_file_, ix + iw - auto_btn_w, dy - 1, auto_btn_w, 25, TRUE);
-    dy += 30;
+    MoveWindow(edt_det_filename_,  ix + 68, dy, iw - 68 - rename_btn_w - auto_btn_w - 10, 22, TRUE);
+    MoveWindow(btn_rename_file_,   ix + iw - rename_btn_w - auto_btn_w - 4, dy - 1, rename_btn_w, 24, TRUE);
+    MoveWindow(btn_autoname_file_, ix + iw - auto_btn_w, dy - 1, auto_btn_w, 24, TRUE);
+    dy += 27;
 
     // Issue Date + Type side-by-side
     int half_w = (iw - 10) / 2;
     MoveWindow(lbl_det_date_, ix, dy, 68, 22, TRUE);
-    MoveWindow(edt_det_date_, ix + 70, dy, half_w - 70, 23, TRUE);
+    MoveWindow(edt_det_date_, ix + 70, dy, half_w - 70, 22, TRUE);
     MoveWindow(lbl_det_type_, ix + half_w + 10, dy, 38, 22, TRUE);
     MoveWindow(cmb_det_type_, ix + half_w + 50, dy, iw - (half_w + 50), 140, TRUE);
-    dy += 30;
+    dy += 27;
 
     // Vendor + Doc #
     MoveWindow(lbl_det_vendor_, ix, dy, 54, 22, TRUE);
-    MoveWindow(edt_det_vendor_, ix + 56, dy, (iw * 60 / 100) - 56, 23, TRUE);
+    MoveWindow(edt_det_vendor_, ix + 56, dy, (iw * 60 / 100) - 56, 22, TRUE);
     int docn_x = ix + (iw * 60 / 100) + 8;
     MoveWindow(lbl_det_docnum_, docn_x, dy, 44, 22, TRUE);
-    MoveWindow(edt_det_docnum_, docn_x + 46, dy, ix + iw - (docn_x + 46), 23, TRUE);
-    dy += 30;
+    MoveWindow(edt_det_docnum_, docn_x + 46, dy, ix + iw - (docn_x + 46), 22, TRUE);
+    dy += 27;
 
-    // Items
-    MoveWindow(lbl_det_items_, ix, dy, iw, 18, TRUE); dy += 20;
-    MoveWindow(edt_det_items_, ix, dy, iw, 68, TRUE); dy += 74;
+    // Items (compact so PDF visual preview gets generous vertical space)
+    MoveWindow(lbl_det_items_, ix, dy, iw, 16, TRUE); dy += 17;
+    MoveWindow(edt_det_items_, ix, dy, iw, 44, TRUE); dy += 49;
 
     // Notes
-    MoveWindow(lbl_det_notes_, ix, dy, iw, 18, TRUE); dy += 20;
-    MoveWindow(edt_det_notes_, ix, dy, iw, 46, TRUE); dy += 54;
+    MoveWindow(lbl_det_notes_, ix, dy, iw, 16, TRUE); dy += 17;
+    MoveWindow(edt_det_notes_, ix, dy, iw, 34, TRUE); dy += 40;
 
-    // Detail Action Buttons (4 equal buttons)
-    int bw = (iw - 18) / 4;
-    MoveWindow(btn_save_meta_,   ix,               dy, bw, 26, TRUE);
-    MoveWindow(btn_open_pdf_,    ix + (bw + 6),    dy, bw, 26, TRUE);
-    MoveWindow(btn_show_folder_, ix + 2 * (bw + 6),dy, bw, 26, TRUE);
-    MoveWindow(btn_reocr_,       ix + 3 * (bw + 6),dy, iw - 3 * (bw + 6), 26, TRUE);
-    dy += 34;
+    // Detail Action Buttons (5 balanced buttons including Edit PDF)
+    int gap = 5;
+    int bw = (iw - 4 * gap) / 5;
+    MoveWindow(btn_save_meta_,   ix,                 dy, bw, 26, TRUE);
+    MoveWindow(btn_open_pdf_,    ix + 1 * (bw + gap),dy, bw, 26, TRUE);
+    MoveWindow(btn_edit_pdf_,    ix + 2 * (bw + gap),dy, bw, 26, TRUE);
+    MoveWindow(btn_show_folder_, ix + 3 * (bw + gap),dy, bw, 26, TRUE);
+    MoveWindow(btn_reocr_,       ix + 4 * (bw + gap),dy, iw - 4 * (bw + gap), 26, TRUE);
+    dy += 32;
 
-    // Extracted OCR Text (fills remaining height)
-    MoveWindow(lbl_det_ocr_, ix, dy, iw, 18, TRUE); dy += 20;
-    int ocr_h = (std::max)(40, (main_y + main_h - 12) - dy);
-    MoveWindow(edt_det_ocr_, ix, dy, iw, ocr_h, TRUE);
+    // Preview Header Toolbar (Toggle Preview/Text + < Page X/N >)
+    int tog_w = 108;
+    int nav_w = 28;
+    int lbl_w = (std::max)(80, iw - tog_w - 2 * nav_w - 14);
+    MoveWindow(btn_toggle_view_,  ix, dy, tog_w, 24, TRUE);
+    MoveWindow(btn_prev_page_,    ix + tog_w + 6, dy, nav_w, 24, TRUE);
+    MoveWindow(lbl_preview_page_, ix + tog_w + 6 + nav_w + 4, dy, lbl_w, 24, TRUE);
+    MoveWindow(btn_next_page_,    ix + iw - nav_w, dy, nav_w, 24, TRUE);
+    dy += 28;
+
+    int pane_h = (std::max)(80, (main_y + main_h - 10) - dy);
+    MoveWindow(preview_canvas_, ix, dy, iw, pane_h, TRUE);
+    MoveWindow(lbl_det_ocr_, ix, dy, iw, 18, TRUE);
+    MoveWindow(edt_det_ocr_, ix, dy + 20, iw, (std::max)(40, pane_h - 20), TRUE);
+    if (show_pdf_preview_ && !preview_loaded_path_.empty()) {
+        InvalidateRect(preview_canvas_, nullptr, TRUE);
+    }
 }
 
 std::string MainWindow::get_control_text(HWND ctrl) const {
@@ -776,19 +858,23 @@ void MainWindow::on_clear_paths_storage() {
         return;
     }
 
+    UndoEntry u;
+    u.kind = UndoKind::ClearPaths;
+    u.description = "Clear folder paths";
+    u.old_saved_paths = saved_paths_;
+    push_undo(std::move(u));
+
     db_.clear_saved_paths();
     saved_paths_.clear();
     settings_.watch_folder.clear();
     populate_saved_paths_ui();
-    update_status_bar("Cleared all stored folder paths.");
+    update_status_bar("Cleared all stored folder paths. (Ctrl+Z to undo)");
 }
 
 void MainWindow::on_upgrade_scan() {
     if (indexer_.is_running()) return;
 
-    std::wstring eng_name = (settings_.ocr_engine == OcrEngine::PaddleOCR)
-        ? L"PaddleOCR (PP-OCRv5 GPU/CPU)"
-        : L"Tesseract OCR";
+    std::wstring eng_name = ocr_engine_display_name(settings_.ocr_engine);
 
     std::wstring prompt =
         L"Re-scan previously indexed PDFs using " + eng_name + L"?\n\n"
@@ -881,6 +967,501 @@ void MainWindow::on_open_pdf_tools() {
     if (out.request_rescan && !indexer_.is_running() && !saved_paths_.empty()) {
         on_start_scan(ScanMode::NewOnly);
     }
+    if (out.did_action && show_pdf_preview_) {
+        render_current_pdf_preview();
+    }
+}
+
+void MainWindow::on_edit_pdf_menu(HWND anchor_btn) {
+    const DocumentRecord* doc = selected_document();
+    if (!doc) {
+        on_open_pdf_tools();
+        return;
+    }
+
+    HMENU menu = CreatePopupMenu();
+    std::wstring cur_p = std::to_wstring(preview_page_idx_ + 1);
+    AppendMenuW(menu, MF_STRING, ID_EDIT_TEXT_ON_PAGE, L"Edit Text on Page (Keep Original Font)...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_EDIT_ROT_CW,  (L"Rotate Page " + cur_p + L" Right 90\u00B0 (Save)").c_str());
+    AppendMenuW(menu, MF_STRING, ID_EDIT_ROT_CCW, (L"Rotate Page " + cur_p + L" Left 90\u00B0 (Save)").c_str());
+    AppendMenuW(menu, MF_STRING, ID_EDIT_DEL_PAGE,(L"Delete Page " + cur_p + L"...").c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_EDIT_ALL_TOOLS, L"Open Full PDF Editor / All 27 PDF Tools...");
+
+    RECT rc{};
+    if (anchor_btn) GetWindowRect(anchor_btn, &rc);
+    else GetCursorPos(reinterpret_cast<POINT*>(&rc));
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+}
+
+namespace {
+bool read_pdf_snapshot_for_undo(const std::wstring& path, std::vector<uint8_t>& out) {
+    if (!read_file_bytes(path, out) || out.size() > 64 * 1024 * 1024) {
+        out.clear();
+        return false;
+    }
+    return !out.empty();
+}
+
+bool restore_pdf_snapshot_for_undo(const std::wstring& path, const std::vector<uint8_t>& bytes) {
+    if (bytes.empty()) return false;
+    std::wstring lp = to_win32_long_path(path);
+    std::wstring tmp = lp + L".dvundo";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const uint8_t* p = bytes.data();
+    size_t rem = bytes.size();
+    bool ok = true;
+    while (rem > 0) {
+        DWORD chunk = static_cast<DWORD>((std::min<size_t>)(rem, 4 * 1024 * 1024));
+        DWORD written = 0;
+        if (!WriteFile(h, p, chunk, &written, nullptr) || written == 0) { ok = false; break; }
+        p += written;
+        rem -= written;
+    }
+    CloseHandle(h);
+    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+    if (!MoveFileExW(tmp.c_str(), lp.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+} // namespace
+
+void MainWindow::push_undo(UndoEntry entry) {
+    undo_stack_.push_back(std::move(entry));
+    if (undo_stack_.size() > 25) {
+        undo_stack_.erase(undo_stack_.begin());
+    }
+}
+
+void MainWindow::on_undo() {
+    if (indexer_.is_running()) {
+        update_status_bar("Cannot undo while scanning is active.");
+        return;
+    }
+    if (undo_stack_.empty()) {
+        update_status_bar("Nothing to undo.");
+        return;
+    }
+
+    UndoEntry u = std::move(undo_stack_.back());
+    undo_stack_.pop_back();
+
+    switch (u.kind) {
+        case UndoKind::FileBytes: {
+            if (restore_pdf_snapshot_for_undo(u.file_path, u.old_file_bytes)) {
+                render_current_pdf_preview();
+                update_status_bar("Undid: " + u.description);
+            } else {
+                MessageBoxW(hwnd_, L"Could not restore PDF file (close it if open in another viewer).", L"Undo Error", MB_OK | MB_ICONERROR);
+            }
+            break;
+        }
+        case UndoKind::RenameFile: {
+            std::wstring cur_p = utf8_to_wide(u.new_path);
+            std::wstring old_p = utf8_to_wide(u.old_path);
+            if (MoveFileW(cur_p.c_str(), old_p.c_str())) {
+                db_.update_file_path(u.doc_id, u.old_path, u.old_name, 0);
+                on_run_search();
+                update_status_bar("Undid: " + u.description);
+            } else {
+                MessageBoxW(hwnd_, L"Could not restore original file name on disk.", L"Undo Rename Error", MB_OK | MB_ICONERROR);
+            }
+            break;
+        }
+        case UndoKind::MetadataEdit: {
+            std::string err;
+            if (db_.update_metadata(u.old_doc, err)) {
+                on_run_search();
+                update_status_bar("Undid: " + u.description);
+            } else {
+                MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"Undo Metadata Error", MB_OK | MB_ICONERROR);
+            }
+            break;
+        }
+        case UndoKind::DeleteDocument: {
+            std::string err;
+            DocumentRecord rec = u.old_doc;
+            if (db_.upsert_document(rec, u.old_pages, err)) {
+                on_run_search();
+                update_status_bar("Undid: " + u.description);
+            } else {
+                MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"Undo Delete Error", MB_OK | MB_ICONERROR);
+            }
+            break;
+        }
+        case UndoKind::ClearPaths: {
+            for (const auto& p : u.old_saved_paths) db_.add_saved_path(p);
+            saved_paths_ = db_.load_saved_paths();
+            populate_saved_paths_ui();
+            update_status_bar("Undid: " + u.description);
+            break;
+        }
+        case UndoKind::ClearList: {
+            std::string err;
+            for (auto& pair : u.old_all_docs) {
+                DocumentRecord rec = pair.first;
+                db_.upsert_document(rec, pair.second, err);
+            }
+            on_run_search();
+            update_status_bar("Undid: " + u.description);
+            break;
+        }
+    }
+}
+
+void MainWindow::on_edit_pdf_text() {
+    const DocumentRecord* doc = selected_document();
+    if (!doc) return;
+    std::wstring path = utf8_to_wide(doc->file_path);
+    std::vector<uint8_t> before_bytes;
+    read_pdf_snapshot_for_undo(path, before_bytes);
+
+    PdfTextEditOutcome out = show_pdf_text_editor_dialog(
+        hwnd_, hInstance_, ui_font_, path, preview_page_idx_);
+    if (out.saved) {
+        if (!before_bytes.empty() && out.saved_path == path) {
+            UndoEntry u;
+            u.kind = UndoKind::FileBytes;
+            u.description = "Edit PDF text (" + doc->file_name + ")";
+            u.file_path = path;
+            u.old_file_bytes = std::move(before_bytes);
+            push_undo(std::move(u));
+        }
+        if (!out.status_message.empty()) update_status_bar(out.status_message + " (Ctrl+Z to undo)");
+        if (show_pdf_preview_) render_current_pdf_preview();
+    }
+}
+
+void MainWindow::on_quick_rotate_page(int delta_deg_cw) {
+    const DocumentRecord* doc = selected_document();
+    if (!doc) return;
+    std::wstring path = utf8_to_wide(doc->file_path);
+    std::vector<uint8_t> before_bytes;
+    read_pdf_snapshot_for_undo(path, before_bytes);
+
+    std::string err;
+    if (rotate_single_page_pdf(path, path, preview_page_idx_, delta_deg_cw, err)) {
+        if (!before_bytes.empty()) {
+            UndoEntry u;
+            u.kind = UndoKind::FileBytes;
+            u.description = "Rotate page " + std::to_string(preview_page_idx_ + 1) + " (" + doc->file_name + ")";
+            u.file_path = path;
+            u.old_file_bytes = std::move(before_bytes);
+            push_undo(std::move(u));
+        }
+        render_current_pdf_preview();
+        update_status_bar("Rotated page " + std::to_string(preview_page_idx_ + 1) + " and saved PDF. (Ctrl+Z to undo)");
+    } else {
+        MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"Rotate Page Error", MB_OK | MB_ICONERROR);
+    }
+}
+
+void MainWindow::on_quick_delete_page() {
+    const DocumentRecord* doc = selected_document();
+    if (!doc) return;
+    std::wstring prompt = L"Permanently delete page " + std::to_wstring(preview_page_idx_ + 1) +
+                          L" from:\n" + utf8_to_wide(doc->file_name) + L"?";
+    if (MessageBoxW(hwnd_, prompt.c_str(), L"Delete Page", MB_YESNO | MB_ICONWARNING) != IDYES) return;
+
+    std::wstring path = utf8_to_wide(doc->file_path);
+    std::vector<uint8_t> before_bytes;
+    read_pdf_snapshot_for_undo(path, before_bytes);
+
+    std::string err;
+    if (delete_single_page_pdf(path, path, preview_page_idx_, err)) {
+        if (!before_bytes.empty()) {
+            UndoEntry u;
+            u.kind = UndoKind::FileBytes;
+            u.description = "Delete page " + std::to_string(preview_page_idx_ + 1) + " (" + doc->file_name + ")";
+            u.file_path = path;
+            u.old_file_bytes = std::move(before_bytes);
+            push_undo(std::move(u));
+        }
+        if (preview_page_idx_ > 0 && preview_page_idx_ >= preview_page_count_ - 1) --preview_page_idx_;
+        render_current_pdf_preview();
+        update_status_bar("Deleted page and saved PDF. (Ctrl+Z to undo)");
+    } else {
+        MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"Delete Page Error", MB_OK | MB_ICONERROR);
+    }
+}
+
+void MainWindow::clear_pdf_preview() {
+    if (preview_hbmp_) {
+        DeleteObject(preview_hbmp_);
+        preview_hbmp_ = nullptr;
+    }
+    preview_bmp_w_ = 0;
+    preview_bmp_h_ = 0;
+    preview_page_count_ = 0;
+    preview_zoom_ = 1.0;
+    preview_pan_x_ = 0.0;
+    preview_pan_y_ = 0.0;
+    preview_panning_ = false;
+    preview_loaded_path_.clear();
+}
+
+void MainWindow::render_current_pdf_preview() {
+    const DocumentRecord* doc = selected_document();
+    if (!doc || doc->file_path.empty()) {
+        clear_pdf_preview();
+        SetWindowTextW(lbl_preview_page_, L"PDF Preview");
+        EnableWindow(btn_prev_page_, FALSE);
+        EnableWindow(btn_next_page_, FALSE);
+        if (preview_canvas_) InvalidateRect(preview_canvas_, nullptr, TRUE);
+        return;
+    }
+
+    std::wstring pdf_path = utf8_to_wide(doc->file_path);
+    RECT rc{};
+    if (preview_canvas_) GetClientRect(preview_canvas_, &rc);
+    int max_w = (std::clamp)(static_cast<int>(rc.right - rc.left) - 16, 480, 1200);
+    int max_h = (std::clamp)(static_cast<int>(rc.bottom - rc.top) - 16, 560, 1400);
+    std::vector<uint8_t> bgra;
+    int bw = 0, bh = 0, total_pg = 0;
+    bool ok = render_pdf_page_preview_bgra(pdf_path, preview_page_idx_, max_w * 2, max_h * 2, bgra, bw, bh, total_pg);
+
+    preview_zoom_ = 1.0;
+    preview_pan_x_ = 0.0;
+    preview_pan_y_ = 0.0;
+    preview_panning_ = false;
+
+    if (preview_hbmp_) {
+        DeleteObject(preview_hbmp_);
+        preview_hbmp_ = nullptr;
+    }
+    preview_bmp_w_ = 0;
+    preview_bmp_h_ = 0;
+    preview_loaded_path_ = pdf_path;
+    preview_page_count_ = total_pg;
+    if (total_pg > 0 && preview_page_idx_ >= total_pg) preview_page_idx_ = total_pg - 1;
+
+    if (ok && bw > 0 && bh > 0 && !bgra.empty()) {
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = bw;
+        bmi.bmiHeader.biHeight = -bh;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* bits = nullptr;
+        HDC hdc = GetDC(hwnd_);
+        HBITMAP hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        ReleaseDC(hwnd_, hdc);
+        if (hbmp && bits) {
+            std::memcpy(bits, bgra.data(), bgra.size());
+            preview_hbmp_ = hbmp;
+            preview_bmp_w_ = bw;
+            preview_bmp_h_ = bh;
+        }
+    }
+
+    if (preview_page_count_ > 0) {
+        std::wstring lbl = L"Page " + std::to_wstring(preview_page_idx_ + 1) + L" / " + std::to_wstring(preview_page_count_);
+        SetWindowTextW(lbl_preview_page_, lbl.c_str());
+        EnableWindow(btn_prev_page_, preview_page_idx_ > 0 ? TRUE : FALSE);
+        EnableWindow(btn_next_page_, (preview_page_idx_ + 1) < preview_page_count_ ? TRUE : FALSE);
+    } else {
+        SetWindowTextW(lbl_preview_page_, L"Preview unavailable");
+        EnableWindow(btn_prev_page_, FALSE);
+        EnableWindow(btn_next_page_, FALSE);
+    }
+
+    if (preview_canvas_) InvalidateRect(preview_canvas_, nullptr, TRUE);
+}
+
+void MainWindow::on_toggle_preview_mode() {
+    show_pdf_preview_ = !show_pdf_preview_;
+    SetWindowTextW(btn_toggle_view_, show_pdf_preview_ ? L"Show OCR Text" : L"Show PDF Preview");
+    ShowWindow(preview_canvas_, show_pdf_preview_ ? SW_SHOW : SW_HIDE);
+    ShowWindow(btn_prev_page_, show_pdf_preview_ ? SW_SHOW : SW_HIDE);
+    ShowWindow(lbl_preview_page_, show_pdf_preview_ ? SW_SHOW : SW_HIDE);
+    ShowWindow(btn_next_page_, show_pdf_preview_ ? SW_SHOW : SW_HIDE);
+    ShowWindow(lbl_det_ocr_, show_pdf_preview_ ? SW_HIDE : SW_SHOW);
+    ShowWindow(edt_det_ocr_, show_pdf_preview_ ? SW_HIDE : SW_SHOW);
+    if (show_pdf_preview_) render_current_pdf_preview();
+}
+
+void MainWindow::on_preview_step_page(int delta) {
+    if (preview_page_count_ <= 0) return;
+    int next = (std::clamp)(preview_page_idx_ + delta, 0, preview_page_count_ - 1);
+    if (next == preview_page_idx_) return;
+    preview_page_idx_ = next;
+    render_current_pdf_preview();
+}
+
+LRESULT CALLBACK MainWindow::preview_canvas_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = reinterpret_cast<MainWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        return TRUE;
+    }
+    if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_LBUTTONDBLCLK:
+            self->on_open_selected_pdf();
+            return 0;
+        case WM_MOUSEWHEEL: {
+            if (!self->preview_hbmp_ || self->preview_bmp_w_ <= 0 || self->preview_bmp_h_ <= 0) return 0;
+            int z = GET_WHEEL_DELTA_WPARAM(wParam);
+            POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hwnd, &pt);
+
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            int cw = (std::max)(1, static_cast<int>(rc.right - rc.left));
+            int ch = (std::max)(1, static_cast<int>(rc.bottom - rc.top));
+            const int margin = 8;
+            double fit_sc = (std::min)(
+                static_cast<double>((std::max)(1, cw - 2 * margin)) / self->preview_bmp_w_,
+                static_cast<double>((std::max)(1, ch - 2 * margin)) / self->preview_bmp_h_);
+
+            double old_dw = self->preview_bmp_w_ * fit_sc * self->preview_zoom_;
+            double old_dh = self->preview_bmp_h_ * fit_sc * self->preview_zoom_;
+            double old_dx = (cw - old_dw) * 0.5 + self->preview_pan_x_;
+            double old_dy = (ch - old_dh) * 0.5 + self->preview_pan_y_;
+            double nx = (old_dw > 1.0) ? ((pt.x - old_dx) / old_dw) : 0.5;
+            double ny = (old_dh > 1.0) ? ((pt.y - old_dy) / old_dh) : 0.5;
+
+            double factor = (z > 0) ? 1.18 : (1.0 / 1.18);
+            self->preview_zoom_ = (std::clamp)(self->preview_zoom_ * factor, 1.0, 4.5);
+            if (self->preview_zoom_ <= 1.03) {
+                self->preview_zoom_ = 1.0;
+                self->preview_pan_x_ = 0.0;
+                self->preview_pan_y_ = 0.0;
+            } else {
+                double new_dw = self->preview_bmp_w_ * fit_sc * self->preview_zoom_;
+                double new_dh = self->preview_bmp_h_ * fit_sc * self->preview_zoom_;
+                double base_dx = (cw - new_dw) * 0.5;
+                double base_dy = (ch - new_dh) * 0.5;
+                self->preview_pan_x_ = pt.x - (base_dx + nx * new_dw);
+                self->preview_pan_y_ = pt.y - (base_dy + ny * new_dh);
+            }
+
+            if (self->preview_page_count_ > 0) {
+                std::wstring lbl = L"Page " + std::to_wstring(self->preview_page_idx_ + 1) +
+                                   L" / " + std::to_wstring(self->preview_page_count_);
+                if (self->preview_zoom_ > 1.01) {
+                    lbl += L" (" + std::to_wstring(static_cast<int>(std::lround(self->preview_zoom_ * 100.0))) + L"%)";
+                }
+                SetWindowTextW(self->lbl_preview_page_, lbl.c_str());
+            }
+            InvalidateRect(hwnd, nullptr, TRUE);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            SetFocus(hwnd);
+            if (self->preview_zoom_ > 1.01) {
+                self->preview_panning_ = true;
+                self->preview_pan_start_ = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                self->preview_pan_orig_x_ = self->preview_pan_x_;
+                self->preview_pan_orig_y_ = self->preview_pan_y_;
+                SetCapture(hwnd);
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (self->preview_panning_) {
+                int x = GET_X_LPARAM(lParam);
+                int y = GET_Y_LPARAM(lParam);
+                self->preview_pan_x_ = self->preview_pan_orig_x_ + static_cast<double>(x - self->preview_pan_start_.x);
+                self->preview_pan_y_ = self->preview_pan_orig_y_ + static_cast<double>(y - self->preview_pan_start_.y);
+                InvalidateRect(hwnd, nullptr, TRUE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (self->preview_panning_) {
+                self->preview_panning_ = false;
+                ReleaseCapture();
+            }
+            return 0;
+        }
+        case WM_RBUTTONUP: {
+            if (self->preview_zoom_ > 1.01) {
+                self->preview_zoom_ = 1.0;
+                self->preview_pan_x_ = 0.0;
+                self->preview_pan_y_ = 0.0;
+                if (self->preview_page_count_ > 0) {
+                    std::wstring lbl = L"Page " + std::to_wstring(self->preview_page_idx_ + 1) +
+                                       L" / " + std::to_wstring(self->preview_page_count_);
+                    SetWindowTextW(self->lbl_preview_page_, lbl.c_str());
+                }
+                InvalidateRect(hwnd, nullptr, TRUE);
+            }
+            return 0;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            int cw = rc.right - rc.left;
+            int ch = rc.bottom - rc.top;
+
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP back = CreateCompatibleBitmap(hdc, (std::max)(1, cw), (std::max)(1, ch));
+            HGDIOBJ old_back = SelectObject(mem, back);
+
+            HBRUSH bg = CreateSolidBrush(RGB(56, 60, 68));
+            FillRect(mem, &rc, bg);
+            DeleteObject(bg);
+
+            if (self->preview_hbmp_ && self->preview_bmp_w_ > 0 && self->preview_bmp_h_ > 0) {
+                const int margin = 8;
+                int avail_w = (std::max)(1, cw - 2 * margin);
+                int avail_h = (std::max)(1, ch - 2 * margin);
+                double fit_sc = (std::min)(
+                    static_cast<double>(avail_w) / static_cast<double>(self->preview_bmp_w_),
+                    static_cast<double>(avail_h) / static_cast<double>(self->preview_bmp_h_));
+                double sc = fit_sc * self->preview_zoom_;
+                int dw = (std::max)(1, static_cast<int>(std::lround(self->preview_bmp_w_ * sc)));
+                int dh = (std::max)(1, static_cast<int>(std::lround(self->preview_bmp_h_ * sc)));
+                int dx = static_cast<int>(std::lround((cw - dw) * 0.5 + self->preview_pan_x_));
+                int dy = static_cast<int>(std::lround((ch - dh) * 0.5 + self->preview_pan_y_));
+
+                RECT sh_rc{ dx + 3, dy + 3, dx + dw + 3, dy + dh + 3 };
+                HBRUSH sh = CreateSolidBrush(RGB(32, 35, 40));
+                FillRect(mem, &sh_rc, sh);
+                DeleteObject(sh);
+
+                HDC src_dc = CreateCompatibleDC(hdc);
+                HGDIOBJ old_src = SelectObject(src_dc, self->preview_hbmp_);
+                SetStretchBltMode(mem, HALFTONE);
+                SetBrushOrgEx(mem, 0, 0, nullptr);
+                StretchBlt(mem, dx, dy, dw, dh, src_dc, 0, 0, self->preview_bmp_w_, self->preview_bmp_h_, SRCCOPY);
+                SelectObject(src_dc, old_src);
+                DeleteDC(src_dc);
+            } else {
+                SetBkMode(mem, TRANSPARENT);
+                SetTextColor(mem, RGB(210, 215, 224));
+                HGDIOBJ old_f = self->ui_font_ ? SelectObject(mem, self->ui_font_) : nullptr;
+                const wchar_t* msg_w = self->selected_document()
+                    ? L"Unable to render PDF preview (file may be locked or missing)."
+                    : L"Select a PDF on the left to preview it here.\nDouble-click to open, scroll wheel to change pages.";
+                DrawTextW(mem, msg_w, -1, &rc, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+                if (old_f) SelectObject(mem, old_f);
+            }
+
+            BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old_back);
+            DeleteObject(back);
+            DeleteDC(mem);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 void MainWindow::on_open_instructions() {
@@ -915,6 +1496,51 @@ void MainWindow::on_clear_filters() {
     EnableWindow(dtp_from_, FALSE);
     EnableWindow(dtp_to_, FALSE);
     on_run_search();
+}
+
+void MainWindow::on_clear_document_list() {
+    if (indexer_.is_running()) {
+        MessageBoxW(hwnd_, L"Stop the active scan before clearing the PDF list.", L"Clear List", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    int total = db_.count_documents();
+    if (total == 0 && results_.empty()) {
+        update_status_bar("PDF list is already empty.");
+        return;
+    }
+
+    std::wstring msg = L"Remove all " + std::to_wstring(total) +
+                       L" indexed PDF(s) from DocVault's list?\n\n"
+                       L"\u2022 Your actual PDF files on disk will NOT be deleted.\n"
+                       L"\u2022 The list will stay empty even after restarting DocVault until you scan again.\n"
+                       L"\u2022 Press Ctrl+Z anytime during this session to undo.";
+    if (MessageBoxW(hwnd_, msg.c_str(), L"Clear PDF List", MB_YESNO | MB_ICONWARNING) != IDYES) {
+        return;
+    }
+
+    // Snapshot documents for Ctrl+Z undo (capped at 1500 docs for instant memory safety)
+    if (total <= 1500) {
+        SearchFilter all_f;
+        all_f.limit = 1500;
+        auto all_docs = db_.search(all_f);
+        UndoEntry u;
+        u.kind = UndoKind::ClearList;
+        u.description = "Clear PDF list (" + std::to_string(all_docs.size()) + " docs)";
+        for (const auto& d : all_docs) {
+            u.old_all_docs.emplace_back(d, db_.get_document_pages(d.id));
+        }
+        push_undo(std::move(u));
+    }
+
+    if (db_.clear_all_documents()) {
+        results_.clear();
+        selected_index_ = -1;
+        ListView_DeleteAllItems(lv_results_);
+        populate_detail_pane(nullptr);
+        update_status_bar("Cleared all indexed PDFs from list. (Ctrl+Z to undo)");
+    } else {
+        MessageBoxW(hwnd_, L"Failed clearing the SQLite document index.", L"Clear List Error", MB_OK | MB_ICONERROR);
+    }
 }
 
 void MainWindow::populate_listview() {
@@ -976,6 +1602,7 @@ void MainWindow::populate_detail_pane(const DocumentRecord* doc) {
     EnableWindow(edt_det_notes_, en);
     EnableWindow(btn_save_meta_, en);
     EnableWindow(btn_open_pdf_, en);
+    EnableWindow(btn_edit_pdf_, en);
     EnableWindow(btn_show_folder_, en);
     EnableWindow(btn_reocr_, en && !indexer_.is_running());
 
@@ -990,6 +1617,12 @@ void MainWindow::populate_detail_pane(const DocumentRecord* doc) {
         SetWindowTextW(edt_det_items_, L"");
         SetWindowTextW(edt_det_notes_, L"");
         SetWindowTextW(edt_det_ocr_, L"");
+        preview_page_idx_ = 0;
+        clear_pdf_preview();
+        SetWindowTextW(lbl_preview_page_, L"PDF Preview");
+        EnableWindow(btn_prev_page_, FALSE);
+        EnableWindow(btn_next_page_, FALSE);
+        if (preview_canvas_) InvalidateRect(preview_canvas_, nullptr, TRUE);
     } else {
         SetWindowTextW(lbl_det_file_, utf8_to_wide(doc->file_path).c_str());
         SetWindowTextW(edt_det_filename_, utf8_to_wide(doc->file_name).c_str());
@@ -1015,11 +1648,16 @@ void MainWindow::populate_detail_pane(const DocumentRecord* doc) {
                                (matched_pages.size() >= 100 ? L"+" : L"") +
                                L" page(s) out of " + std::to_wstring(doc->page_count) + L":";
             SetWindowTextW(lbl_det_ocr_, hdr.c_str());
+            preview_page_idx_ = (std::max)(0, matched_pages[0] - 1);
         } else {
             std::wstring hdr = L"Extracted Text (" + std::to_wstring(doc->page_count) + L" page(s), read-only):";
             SetWindowTextW(lbl_det_ocr_, hdr.c_str());
+            preview_page_idx_ = (doc->match_page > 0) ? (doc->match_page - 1) : 0;
         }
         set_control_text(edt_det_ocr_, preview);
+        if (show_pdf_preview_) {
+            render_current_pdf_preview();
+        }
     }
     updating_detail_ = false;
 }
@@ -1044,9 +1682,17 @@ void MainWindow::on_save_metadata() {
     updated.notes = trim(get_control_text(edt_det_notes_));
 
     std::string err;
+    DocumentRecord prev_doc = results_[static_cast<size_t>(selected_index_)];
     if (!db_.update_metadata(updated, err)) {
         MessageBoxW(hwnd_, utf8_to_wide("Failed to save edits:\n" + err).c_str(), L"DocVault Error", MB_OK | MB_ICONERROR);
         return;
+    }
+    {
+        UndoEntry u;
+        u.kind = UndoKind::MetadataEdit;
+        u.description = "Edit metadata (" + updated.file_name + ")";
+        u.old_doc = std::move(prev_doc);
+        push_undo(std::move(u));
     }
 
     int saved_idx = selected_index_;
@@ -1057,7 +1703,7 @@ void MainWindow::on_save_metadata() {
         selected_index_ = saved_idx;
         populate_detail_pane(&results_[static_cast<size_t>(saved_idx)]);
     }
-    update_status_bar("Saved edits for " + updated.file_name);
+    update_status_bar("Saved edits for " + updated.file_name + " (Ctrl+Z to undo)");
 }
 
 void MainWindow::on_rename_inline() {
@@ -1181,6 +1827,17 @@ bool MainWindow::perform_rename_document(const std::string& requested_name) {
     }
 
     int saved_idx = selected_index_;
+    {
+        UndoEntry u;
+        u.kind = UndoKind::RenameFile;
+        u.description = "Rename \"" + cur_doc.file_name + "\" -> \"" + final_name + "\"";
+        u.doc_id = cur_doc.id;
+        u.old_path = cur_doc.file_path;
+        u.old_name = cur_doc.file_name;
+        u.new_path = new_utf8_path;
+        u.new_name = final_name;
+        push_undo(std::move(u));
+    }
     cur_doc.file_path = new_utf8_path;
     cur_doc.file_name = final_name;
 
@@ -1191,7 +1848,7 @@ bool MainWindow::perform_rename_document(const std::string& requested_name) {
         selected_index_ = saved_idx;
         populate_detail_pane(&results_[static_cast<size_t>(saved_idx)]);
     }
-    update_status_bar("Renamed file to \"" + final_name + "\"");
+    update_status_bar("Renamed file to \"" + final_name + "\" (Ctrl+Z to undo)");
     return true;
 }
 
@@ -1244,6 +1901,12 @@ void MainWindow::on_delete_selected() {
     if (!doc) return;
     std::wstring msg = L"Remove \"" + utf8_to_wide(doc->file_name) + L"\" from the search index?\n(The original PDF file on disk will NOT be deleted.)";
     if (MessageBoxW(hwnd_, msg.c_str(), L"Remove from Index", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+        UndoEntry u;
+        u.kind = UndoKind::DeleteDocument;
+        u.description = "Remove \"" + doc->file_name + "\" from index";
+        u.old_doc = *doc;
+        u.old_pages = db_.get_document_pages(doc->id);
+        push_undo(std::move(u));
         db_.delete_document(doc->id);
         on_run_search();
         update_status_bar("Removed entry from index.");
@@ -1406,6 +2069,16 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_MOUSEWHEEL: {
+            if (preview_canvas_ && show_pdf_preview_) {
+                POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                if (WindowFromPoint(pt) == preview_canvas_) {
+                    return SendMessageW(preview_canvas_, WM_MOUSEWHEEL, wParam, lParam);
+                }
+            }
+            break;
+        }
+
         case WM_TIMER:
             if (wParam == TIMER_SEARCH_DEBOUNCE) {
                 KillTimer(hwnd_, TIMER_SEARCH_DEBOUNCE);
@@ -1437,12 +2110,24 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_BTN_SETTINGS:     if (code == BN_CLICKED) on_open_settings(); return 0;
                 case ID_BTN_HELP:         if (code == BN_CLICKED) on_open_instructions(); return 0;
                 case ID_BTN_CLEAR:        if (code == BN_CLICKED) on_clear_filters(); return 0;
+                case ID_BTN_CLEAR_LIST:   if (code == BN_CLICKED) on_clear_document_list(); return 0;
                 case ID_BTN_RENAME_FILE:  if (code == BN_CLICKED) on_rename_inline(); return 0;
                 case ID_BTN_AUTONAME_FILE:if (code == BN_CLICKED) on_auto_name_suggest(); return 0;
-                case ID_BTN_SAVE_META:  if (code == BN_CLICKED) on_save_metadata(); return 0;
-                case ID_BTN_OPEN_PDF:   if (code == BN_CLICKED) on_open_selected_pdf(); return 0;
-                case ID_BTN_SHOW_FOLDER:if (code == BN_CLICKED) on_show_selected_in_explorer(); return 0;
-                case ID_BTN_REOCR:      if (code == BN_CLICKED) on_reocr_selected(false); return 0;
+                case ID_BTN_SAVE_META:   if (code == BN_CLICKED) on_save_metadata(); return 0;
+                case ID_BTN_OPEN_PDF:    if (code == BN_CLICKED) on_open_selected_pdf(); return 0;
+                case ID_BTN_EDIT_PDF:    if (code == BN_CLICKED) on_edit_pdf_menu(btn_edit_pdf_); return 0;
+                case ID_BTN_SHOW_FOLDER: if (code == BN_CLICKED) on_show_selected_in_explorer(); return 0;
+                case ID_BTN_REOCR:       if (code == BN_CLICKED) on_reocr_selected(false); return 0;
+                case ID_BTN_TOGGLE_VIEW: if (code == BN_CLICKED) on_toggle_preview_mode(); return 0;
+                case ID_BTN_PREV_PAGE:   if (code == BN_CLICKED) on_preview_step_page(-1); return 0;
+                case ID_BTN_NEXT_PAGE:   if (code == BN_CLICKED) on_preview_step_page(1); return 0;
+
+                case ID_EDIT_TEXT_ON_PAGE: on_edit_pdf_text(); return 0;
+                case ID_EDIT_ROT_CW:     on_quick_rotate_page(90); return 0;
+                case ID_EDIT_ROT_CCW:    on_quick_rotate_page(270); return 0;
+                case ID_EDIT_DEL_PAGE:   on_quick_delete_page(); return 0;
+                case ID_EDIT_ALL_TOOLS:    on_open_pdf_tools(); return 0;
+                case ID_ACCEL_UNDO:        on_undo(); return 0;
 
                 case ID_EDT_SEARCH:
                     if (code == EN_CHANGE) {

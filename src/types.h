@@ -49,7 +49,9 @@ struct SearchFilter {
 
 enum class OcrEngine {
     Tesseract = 0,
-    PaddleOCR = 1
+    PaddleOCR = 1,
+    WindowsOcr = 2,
+    HybridBest = 3
 };
 
 enum class AiProvider {
@@ -113,14 +115,27 @@ struct IndexProgress {
 
 inline const char* ocr_engine_to_string(OcrEngine e) {
     switch (e) {
-        case OcrEngine::PaddleOCR: return "paddleocr";
-        default: return "tesseract";
+        case OcrEngine::PaddleOCR:  return "paddleocr";
+        case OcrEngine::WindowsOcr: return "winocr";
+        case OcrEngine::HybridBest: return "hybrid";
+        default:                    return "tesseract";
     }
 }
 
 inline OcrEngine ocr_engine_from_string(const std::string& s) {
     if (s == "paddleocr") return OcrEngine::PaddleOCR;
+    if (s == "winocr")    return OcrEngine::WindowsOcr;
+    if (s == "hybrid")    return OcrEngine::HybridBest;
     return OcrEngine::Tesseract;
+}
+
+inline const wchar_t* ocr_engine_display_name(OcrEngine e) {
+    switch (e) {
+        case OcrEngine::PaddleOCR:  return L"PaddleOCR (PP-OCRv5 Neural GPU/CPU)";
+        case OcrEngine::WindowsOcr: return L"Windows Built-in OCR (Native OS)";
+        case OcrEngine::HybridBest: return L"Hybrid Best-of-Both (PaddleOCR + Tesseract)";
+        default:                    return L"Tesseract OCR (Word-Level Greek TSV)";
+    }
 }
 
 inline const char* ai_provider_to_string(AiProvider p) {

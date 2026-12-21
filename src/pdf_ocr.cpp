@@ -5,6 +5,10 @@
 #include <windows.h>
 #include <winrt/Windows.Data.Pdf.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Globalization.h>
+#include <winrt/Windows.Graphics.Imaging.h>
+#include <winrt/Windows.Media.Ocr.h>
 #include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Storage.Streams.h>
 
@@ -910,6 +914,370 @@ PaddleWorkerSession& get_paddle_session() {
 // -----------------------------------------------------------------------------
 // Classic Tesseract OCR per-page runner
 // -----------------------------------------------------------------------------
+// =============================================================================
+// Text Quality Scorer (Greek + English aware) & Word-Box Splitting Helpers
+// =============================================================================
+double score_ocr_text_quality(const std::string& utf8, double avg_conf = 0.85) {
+    std::wstring ws = utf8_to_wide(utf8);
+    if (ws.empty()) return 0.0;
+    int good_chars = 0;
+    int greek_accented = 0;
+    int bad_chars = 0;
+    for (wchar_t ch : ws) {
+        if (ch == L' ' || ch == L'\n' || ch == L'\r' || ch == L'\t') continue;
+        if ((ch >= 0x0370 && ch <= 0x03FF) || (ch >= 0x1F00 && ch <= 0x1FFF)) {
+            ++good_chars;
+            if (ch == 0x03AC || ch == 0x03AD || ch == 0x03AE || ch == 0x03AF ||
+                ch == 0x03CC || ch == 0x03CD || ch == 0x03CE || ch == 0x0386 ||
+                ch == 0x0388 || ch == 0x0389 || ch == 0x038A || ch == 0x038C ||
+                ch == 0x038E || ch == 0x038F || ch == 0x03CA || ch == 0x03CB) {
+                ++greek_accented;
+            }
+        } else if ((ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z') ||
+                   (ch >= L'0' && ch <= L'9') || ch == 0x20AC) {
+            ++good_chars;
+        } else if (ch == L'.' || ch == L',' || ch == L'-' || ch == L'/' || ch == L':' ||
+                   ch == L'(' || ch == L')' || ch == L'%' || ch == L'+' || ch == L';' || ch == L'"') {
+            // Normal punctuation
+        } else if (ch == 0xFFFD || ch < 0x20 || ch == L'~' || ch == L'|' || ch == L'^' || ch == L'`') {
+            ++bad_chars;
+        }
+    }
+    if (good_chars == 0) return 0.0;
+    double conf_factor = (std::clamp)(avg_conf, 0.25, 1.0);
+    double score = (static_cast<double>(good_chars) + 0.35 * static_cast<double>(greek_accented)
+                    - 2.2 * static_cast<double>(bad_chars)) * conf_factor;
+    return (std::max)(0.0, score);
+}
+
+std::string boxes_to_plain_text(const std::vector<OcrTextBox>& boxes) {
+    if (boxes.empty()) return {};
+    std::ostringstream oss;
+    double prev_y = -1.0;
+    double prev_h = 0.02;
+    for (size_t i = 0; i < boxes.size(); ++i) {
+        const auto& b = boxes[i];
+        double cy = 0.5 * (b.y1 + b.y2);
+        double h = (std::max)(0.005, b.y2 - b.y1);
+        if (i > 0) {
+            if (std::fabs(cy - prev_y) > (std::max)(h, prev_h) * 0.65) {
+                oss << '\n';
+            } else {
+                oss << ' ';
+            }
+        }
+        oss << b.text;
+        prev_y = cy;
+        prev_h = h;
+    }
+    return oss.str();
+}
+
+// Splits multi-word line boxes proportionally into word boxes so mouse text selection aligns tightly
+void split_line_boxes_to_words(std::vector<OcrTextBox>& boxes) {
+    std::vector<OcrTextBox> out;
+    out.reserve(boxes.size() * 3);
+    for (const auto& b : boxes) {
+        std::wstring ws = utf8_to_wide(b.text);
+        if (ws.find(L' ') == std::wstring::npos && ws.find(L'\t') == std::wstring::npos) {
+            out.push_back(b);
+            continue;
+        }
+        size_t total_chars = ws.size();
+        if (total_chars == 0) continue;
+        double span_x = (std::max)(0.001, b.x2 - b.x1);
+        size_t i = 0;
+        while (i < total_chars) {
+            while (i < total_chars && (ws[i] == L' ' || ws[i] == L'\t')) ++i;
+            if (i >= total_chars) break;
+            size_t start = i;
+            while (i < total_chars && ws[i] != L' ' && ws[i] != L'\t') ++i;
+            std::wstring word = ws.substr(start, i - start);
+            OcrTextBox wb;
+            wb.text = wide_to_utf8(word);
+            wb.x1 = b.x1 + span_x * (static_cast<double>(start) / static_cast<double>(total_chars));
+            wb.x2 = b.x1 + span_x * (static_cast<double>(i) / static_cast<double>(total_chars));
+            wb.y1 = b.y1;
+            wb.y2 = b.y2;
+            wb.score = b.score;
+            if (!wb.text.empty()) out.push_back(std::move(wb));
+        }
+    }
+    boxes = std::move(out);
+}
+
+// =============================================================================
+// Windows Built-in OCR (WinRT Windows.Media.Ocr — Native OS, Word-Level Boxes)
+// =============================================================================
+winrt::Windows::Media::Ocr::OcrEngine create_winrt_ocr_engine(const std::string& preferred_lang, std::string& out_lang_tag) {
+    using winrt::Windows::Media::Ocr::OcrEngine;
+    auto avail = OcrEngine::AvailableRecognizerLanguages();
+    if (avail.Size() == 0) return nullptr;
+
+    std::string pref = preferred_lang;
+    for (char& c : pref) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    bool want_greek = (pref.empty() || pref.find("el") != std::string::npos || pref.find("gre") != std::string::npos);
+
+    winrt::Windows::Globalization::Language chosen{ nullptr };
+    if (want_greek) {
+        for (const auto& lang : avail) {
+            std::string tag = wide_to_utf8(std::wstring(lang.LanguageTag().c_str()));
+            if (tag.rfind("el", 0) == 0 || tag.rfind("EL", 0) == 0) {
+                chosen = lang;
+                out_lang_tag = tag;
+                break;
+            }
+        }
+    }
+    if (!chosen && !pref.empty() && !want_greek) {
+        for (const auto& lang : avail) {
+            std::string tag = wide_to_utf8(std::wstring(lang.LanguageTag().c_str()));
+            std::string low = tag;
+            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (low.rfind(pref.substr(0, (std::min<size_t>)(2, pref.size())), 0) == 0) {
+                chosen = lang;
+                out_lang_tag = tag;
+                break;
+            }
+        }
+    }
+    if (chosen) {
+        auto eng = OcrEngine::TryCreateFromLanguage(chosen);
+        if (eng) return eng;
+    }
+    auto prof = OcrEngine::TryCreateFromUserProfileLanguages();
+    if (prof) {
+        out_lang_tag = wide_to_utf8(std::wstring(prof.RecognizerLanguage().LanguageTag().c_str()));
+        return prof;
+    }
+    auto first = avail.GetAt(0);
+    out_lang_tag = wide_to_utf8(std::wstring(first.LanguageTag().c_str()));
+    return OcrEngine::TryCreateFromLanguage(first);
+}
+
+bool run_winrt_ocr_boxes_internal(
+    const std::wstring& image_path,
+    const std::string& preferred_lang,
+    std::vector<OcrTextBox>& out_boxes,
+    std::string& out_plain_text,
+    std::string& out_lang_tag,
+    std::string& out_error) {
+
+    out_boxes.clear();
+    out_plain_text.clear();
+    try {
+        try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+        auto engine = create_winrt_ocr_engine(preferred_lang, out_lang_tag);
+        if (!engine) {
+            out_error = "No Windows OCR language packs are installed. Install Greek/English language pack in Windows Settings > Time & Language.";
+            return false;
+        }
+        fs::path abs_p = fs::absolute(image_path);
+        auto file = winrt::Windows::Storage::StorageFile::GetFileFromPathAsync(abs_p.wstring()).get();
+        auto stream = file.OpenAsync(winrt::Windows::Storage::FileAccessMode::Read).get();
+        auto decoder = winrt::Windows::Graphics::Imaging::BitmapDecoder::CreateAsync(stream).get();
+        auto soft_bmp = decoder.GetSoftwareBitmapAsync().get();
+        int img_w = soft_bmp.PixelWidth();
+        int img_h = soft_bmp.PixelHeight();
+        if (img_w <= 0 || img_h <= 0) {
+            out_error = "Windows OCR could not decode page image.";
+            return false;
+        }
+        auto result = engine.RecognizeAsync(soft_bmp).get();
+        std::ostringstream text_ss;
+        bool first_line = true;
+        for (const auto& line : result.Lines()) {
+            if (!first_line) text_ss << '\n';
+            first_line = false;
+            text_ss << wide_to_utf8(std::wstring(line.Text().c_str()));
+            for (const auto& word : line.Words()) {
+                std::string wt = trim(wide_to_utf8(std::wstring(word.Text().c_str())));
+                if (wt.empty()) continue;
+                auto r = word.BoundingRect();
+                OcrTextBox b;
+                b.text = std::move(wt);
+                b.x1 = (std::clamp)(static_cast<double>(r.X) / static_cast<double>(img_w), 0.0, 1.0);
+                b.y1 = (std::clamp)(static_cast<double>(r.Y) / static_cast<double>(img_h), 0.0, 1.0);
+                b.x2 = (std::clamp)(static_cast<double>(r.X + r.Width) / static_cast<double>(img_w), 0.0, 1.0);
+                b.y2 = (std::clamp)(static_cast<double>(r.Y + r.Height) / static_cast<double>(img_h), 0.0, 1.0);
+                b.score = 0.90;
+                out_boxes.push_back(std::move(b));
+            }
+        }
+        out_plain_text = text_ss.str();
+        return true;
+    } catch (const winrt::hresult_error& ex) {
+        out_error = "Windows OCR error: " + wide_to_utf8(std::wstring(ex.message().c_str()));
+        return false;
+    } catch (const std::exception& ex) {
+        out_error = std::string("Windows OCR exception: ") + ex.what();
+        return false;
+    }
+}
+
+// =============================================================================
+// Tesseract Word-Level TSV Runner
+// =============================================================================
+bool run_tesseract_tsv_on_image(
+    const std::wstring& tesseract_exe,
+    const std::wstring& image_path,
+    const std::string& langs,
+    int img_w,
+    int img_h,
+    const std::atomic<bool>& cancel_flag,
+    std::vector<OcrTextBox>& out_boxes,
+    std::string& out_error) {
+
+    out_boxes.clear();
+    if (img_w <= 0 || img_h <= 0) {
+        out_error = "Invalid image dimensions for Tesseract TSV.";
+        return false;
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hOutRead = nullptr, hOutWrite = nullptr;
+    HANDLE hErrRead = nullptr, hErrWrite = nullptr;
+    if (!CreatePipe(&hOutRead, &hOutWrite, &sa, 0)) {
+        out_error = "Failed to create stdout pipe for Tesseract TSV";
+        return false;
+    }
+    if (!CreatePipe(&hErrRead, &hErrWrite, &sa, 0)) {
+        CloseHandle(hOutRead);
+        CloseHandle(hOutWrite);
+        out_error = "Failed to create stderr pipe for Tesseract TSV";
+        return false;
+    }
+    SetHandleInformation(hOutRead, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(hErrRead, HANDLE_FLAG_INHERIT, 0);
+
+    std::wstring wlangs = utf8_to_wide(langs.empty() ? "ell+eng" : langs);
+    std::wstring cmd = L"\"" + tesseract_exe + L"\" \"" + image_path + L"\" stdout -l " + wlangs + L" --oem 1 --psm 3 tsv";
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hOutWrite;
+    si.hStdError = hErrWrite;
+
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back(L'\0');
+
+    BOOL created = CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                                  nullptr, nullptr, &si, &pi);
+    CloseHandle(hOutWrite);
+    CloseHandle(hErrWrite);
+
+    if (!created) {
+        DWORD err = GetLastError();
+        CloseHandle(hOutRead);
+        CloseHandle(hErrRead);
+        out_error = "Failed to start Tesseract TSV (error " + std::to_string(err) + "). Check Tesseract path in Settings.";
+        return false;
+    }
+
+    std::string stdout_data, stderr_data;
+    char buf[4096];
+    while (true) {
+        if (cancel_flag.load()) {
+            TerminateProcess(pi.hProcess, 1);
+            break;
+        }
+        bool did_io = false;
+        DWORD avail = 0;
+        if (PeekNamedPipe(hOutRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            DWORD got = 0;
+            if (ReadFile(hOutRead, buf, (std::min)(avail, static_cast<DWORD>(sizeof(buf))), &got, nullptr) && got > 0) {
+                stdout_data.append(buf, got);
+                did_io = true;
+            }
+        }
+        avail = 0;
+        if (PeekNamedPipe(hErrRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            DWORD got = 0;
+            if (ReadFile(hErrRead, buf, (std::min)(avail, static_cast<DWORD>(sizeof(buf))), &got, nullptr) && got > 0) {
+                stderr_data.append(buf, got);
+                did_io = true;
+            }
+        }
+        DWORD wait_res = WaitForSingleObject(pi.hProcess, did_io ? 0 : 15);
+        if (wait_res == WAIT_OBJECT_0) {
+            DWORD got = 0;
+            while (PeekNamedPipe(hOutRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                if (!ReadFile(hOutRead, buf, (std::min)(avail, static_cast<DWORD>(sizeof(buf))), &got, nullptr) || got == 0) break;
+                stdout_data.append(buf, got);
+            }
+            while (PeekNamedPipe(hErrRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                if (!ReadFile(hErrRead, buf, (std::min)(avail, static_cast<DWORD>(sizeof(buf))), &got, nullptr) || got == 0) break;
+                stderr_data.append(buf, got);
+            }
+            break;
+        }
+    }
+
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(hOutRead);
+    CloseHandle(hErrRead);
+
+    if (cancel_flag.load()) {
+        out_error = "Cancelled";
+        return false;
+    }
+    if (exit_code != 0) {
+        out_error = "Tesseract TSV exited with code " + std::to_string(exit_code);
+        if (!stderr_data.empty()) out_error += ": " + trim(stderr_data);
+        return false;
+    }
+
+    // Parse TSV: level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext
+    std::istringstream iss(stdout_data);
+    std::string line;
+    bool first = true;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (first) { first = false; continue; }
+        std::vector<std::string> cols;
+        size_t start = 0;
+        for (int c = 0; c < 11; ++c) {
+            size_t tab = line.find('\t', start);
+            if (tab == std::string::npos) break;
+            cols.push_back(line.substr(start, tab - start));
+            start = tab + 1;
+        }
+        if (cols.size() < 11) continue;
+        std::string txt = trim(line.substr(start));
+        if (txt.empty()) continue;
+        try {
+            int level = std::stoi(cols[0]);
+            if (level != 5) continue;
+            double left = std::stod(cols[6]);
+            double top = std::stod(cols[7]);
+            double w = std::stod(cols[8]);
+            double h = std::stod(cols[9]);
+            double conf = std::stod(cols[10]);
+            if (w <= 0.0 || h <= 0.0 || conf < 0.0) continue;
+            OcrTextBox b;
+            b.text = std::move(txt);
+            b.x1 = (std::clamp)(left / static_cast<double>(img_w), 0.0, 1.0);
+            b.y1 = (std::clamp)(top / static_cast<double>(img_h), 0.0, 1.0);
+            b.x2 = (std::clamp)((left + w) / static_cast<double>(img_w), 0.0, 1.0);
+            b.y2 = (std::clamp)((top + h) / static_cast<double>(img_h), 0.0, 1.0);
+            b.score = (std::clamp)(conf / 100.0, 0.0, 1.0);
+            out_boxes.push_back(std::move(b));
+        } catch (...) {
+            continue;
+        }
+    }
+    return true;
+}
+
 bool run_tesseract_on_image(
     const std::wstring& tesseract_exe,
     const std::wstring& image_path,
@@ -1189,6 +1557,39 @@ bool verify_paddle_setup(const AppSettings& settings, std::string& out_error) {
     return true;
 }
 
+std::string list_windows_ocr_languages() {
+    try {
+        try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+        auto avail = winrt::Windows::Media::Ocr::OcrEngine::AvailableRecognizerLanguages();
+        std::ostringstream oss;
+        bool first = true;
+        for (const auto& lang : avail) {
+            if (!first) oss << ", ";
+            first = false;
+            oss << wide_to_utf8(std::wstring(lang.LanguageTag().c_str()));
+        }
+        return oss.str();
+    } catch (...) {
+        return {};
+    }
+}
+
+bool verify_windows_ocr(const std::string& preferred_lang, std::string& out_error) {
+    try {
+        try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+        std::string tag;
+        auto eng = create_winrt_ocr_engine(preferred_lang, tag);
+        if (!eng) {
+            out_error = "No Windows OCR language packs found. Install a language pack (e.g. Greek / English) in Windows Settings.";
+            return false;
+        }
+        return true;
+    } catch (const std::exception& ex) {
+        out_error = std::string("Windows OCR unavailable: ") + ex.what();
+        return false;
+    }
+}
+
 void shutdown_paddle_worker() {
     get_paddle_session().shutdown();
 }
@@ -1213,6 +1614,125 @@ bool paddle_ocr_image_boxes(
                                           out_boxes, out_rotated_deg, out_error);
 }
 
+bool tesseract_ocr_image_boxes(
+    const AppSettings& settings,
+    const std::wstring& image_path,
+    int img_w,
+    int img_h,
+    const std::atomic<bool>& cancel_flag,
+    std::vector<OcrTextBox>& out_boxes,
+    std::string& out_error) {
+    if (!verify_tesseract_path(settings.tesseract_path)) {
+        out_error = "Tesseract executable not found at: " + settings.tesseract_path;
+        return false;
+    }
+    return run_tesseract_tsv_on_image(utf8_to_wide(settings.tesseract_path), image_path,
+                                      settings.tesseract_langs, img_w, img_h, cancel_flag,
+                                      out_boxes, out_error);
+}
+
+bool windows_ocr_image_boxes(
+    const AppSettings& settings,
+    const std::wstring& image_path,
+    const std::atomic<bool>& cancel_flag,
+    std::vector<OcrTextBox>& out_boxes,
+    std::string& out_error) {
+    if (cancel_flag.load()) {
+        out_error = "Cancelled";
+        return false;
+    }
+    std::string plain, tag;
+    std::string pref = !settings.paddle_lang.empty() ? settings.paddle_lang : settings.tesseract_langs;
+    return run_winrt_ocr_boxes_internal(image_path, pref, out_boxes, plain, tag, out_error);
+}
+
+bool ocr_image_boxes_with_engine(
+    OcrEngine engine,
+    const AppSettings& settings,
+    const std::wstring& image_path,
+    int img_w,
+    int img_h,
+    bool detect_rotation,
+    const std::atomic<bool>& cancel_flag,
+    std::vector<OcrTextBox>& out_boxes,
+    int& out_rotated_deg,
+    std::string& out_engine_label,
+    std::string& out_error) {
+
+    out_boxes.clear();
+    out_rotated_deg = 0;
+
+    if (engine == OcrEngine::Tesseract) {
+        out_engine_label = "Tesseract TSV (" + settings.tesseract_langs + ")";
+        return tesseract_ocr_image_boxes(settings, image_path, img_w, img_h, cancel_flag, out_boxes, out_error);
+    }
+    if (engine == OcrEngine::WindowsOcr) {
+        out_engine_label = "Windows Built-in OCR";
+        return windows_ocr_image_boxes(settings, image_path, cancel_flag, out_boxes, out_error);
+    }
+    if (engine == OcrEngine::PaddleOCR) {
+        out_engine_label = "PaddleOCR PP-OCRv5";
+        bool ok = paddle_ocr_image_boxes(settings, image_path, detect_rotation, cancel_flag, out_boxes, out_rotated_deg, out_error);
+        if (ok) split_line_boxes_to_words(out_boxes);
+        return ok;
+    }
+
+    // OcrEngine::HybridBest: run available engines and pick the highest Greek/English quality score
+    std::vector<OcrTextBox> tess_boxes, paddle_boxes, win_boxes;
+    std::string tess_err, paddle_err, win_err;
+    bool tess_ok = false, paddle_ok = false, win_ok = false;
+
+    if (verify_tesseract_path(settings.tesseract_path)) {
+        tess_ok = tesseract_ocr_image_boxes(settings, image_path, img_w, img_h, cancel_flag, tess_boxes, tess_err);
+    }
+    std::string p_check;
+    if (!cancel_flag.load() && verify_paddle_setup(settings, p_check)) {
+        paddle_ok = paddle_ocr_image_boxes(settings, image_path, detect_rotation, cancel_flag, paddle_boxes, out_rotated_deg, paddle_err);
+        if (paddle_ok) split_line_boxes_to_words(paddle_boxes);
+    }
+    if (!tess_ok && !paddle_ok && !cancel_flag.load()) {
+        win_ok = windows_ocr_image_boxes(settings, image_path, cancel_flag, win_boxes, win_err);
+    }
+
+    auto avg_conf = [](const std::vector<OcrTextBox>& bs) {
+        if (bs.empty()) return 0.0;
+        double sum = 0.0;
+        for (const auto& b : bs) sum += b.score;
+        return sum / static_cast<double>(bs.size());
+    };
+
+    double best_score = -1.0;
+    if (tess_ok) {
+        double sc = score_ocr_text_quality(boxes_to_plain_text(tess_boxes), avg_conf(tess_boxes)) * 1.08;
+        if (sc > best_score) {
+            best_score = sc;
+            out_boxes = std::move(tess_boxes);
+            out_engine_label = "Hybrid -> Tesseract TSV";
+        }
+    }
+    if (paddle_ok) {
+        double sc = score_ocr_text_quality(boxes_to_plain_text(paddle_boxes), avg_conf(paddle_boxes));
+        if (sc > best_score) {
+            best_score = sc;
+            out_boxes = std::move(paddle_boxes);
+            out_engine_label = "Hybrid -> PaddleOCR";
+        }
+    }
+    if (win_ok) {
+        double sc = score_ocr_text_quality(boxes_to_plain_text(win_boxes), avg_conf(win_boxes));
+        if (sc > best_score) {
+            best_score = sc;
+            out_boxes = std::move(win_boxes);
+            out_engine_label = "Hybrid -> Windows OCR";
+        }
+    }
+
+    if (best_score >= 0.0) return true;
+    out_error = !paddle_err.empty() ? paddle_err : (!tess_err.empty() ? tess_err : win_err);
+    if (out_error.empty()) out_error = "No OCR engine succeeded in Hybrid mode.";
+    return false;
+}
+
 OcrResult ocr_pdf_file(
     const std::wstring& pdf_path,
     const AppSettings& settings,
@@ -1221,8 +1741,14 @@ OcrResult ocr_pdf_file(
     const PageProgressCallback& on_page_progress) {
 
     OcrResult res;
-    bool use_paddle = (settings.ocr_engine == OcrEngine::PaddleOCR);
+    OcrEngine active_engine = settings.ocr_engine;
+    bool use_paddle = (active_engine == OcrEngine::PaddleOCR);
+    bool use_winocr = (active_engine == OcrEngine::WindowsOcr);
+    bool use_hybrid = (active_engine == OcrEngine::HybridBest);
+    bool hybrid_has_paddle = false;
+    bool hybrid_has_tess = false;
     std::string active_paddle_device = settings.paddle_device;
+    std::string active_winocr_lang;
 
     // -------------------------------------------------------------------------
     // Phase 1: Load PDF into Google PDFium & extract embedded selectable text
@@ -1241,7 +1767,8 @@ OcrResult ocr_pdf_file(
     };
 
     {
-        HANDLE hFile = CreateFileW(pdf_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        std::wstring lp = to_win32_long_path(pdf_path);
+        HANDLE hFile = CreateFileW(lp.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hFile != INVALID_HANDLE_VALUE) {
             LARGE_INTEGER sz{};
@@ -1346,6 +1873,26 @@ OcrResult ocr_pdf_file(
                 res.error = p_err;
                 return res;
             }
+        } else if (use_winocr) {
+            std::string w_err;
+            std::string pref = !settings.paddle_lang.empty() ? settings.paddle_lang : settings.tesseract_langs;
+            if (!verify_windows_ocr(pref, w_err)) {
+                close_fdoc();
+                res.error = w_err;
+                return res;
+            }
+        } else if (use_hybrid) {
+            std::string p_err, w_err;
+            hybrid_has_paddle = verify_paddle_setup(settings, p_err);
+            hybrid_has_tess = verify_tesseract_path(settings.tesseract_path);
+            if (!hybrid_has_paddle && !hybrid_has_tess) {
+                std::string pref = !settings.paddle_lang.empty() ? settings.paddle_lang : settings.tesseract_langs;
+                if (!verify_windows_ocr(pref, w_err)) {
+                    close_fdoc();
+                    res.error = "Hybrid OCR requires PaddleOCR, Tesseract, or Windows OCR. " + p_err;
+                    return res;
+                }
+            }
         } else {
             if (!verify_tesseract_path(settings.tesseract_path)) {
                 close_fdoc();
@@ -1402,19 +1949,22 @@ OcrResult ocr_pdf_file(
     if (!ocr_needed_pages.empty()) {
         int total_ocr = static_cast<int>(ocr_needed_pages.size());
 
-        if (use_paddle) {
+        if (use_paddle || (use_hybrid && hybrid_has_paddle)) {
             if (on_page_progress) {
-                on_page_progress(0, total_ocr, "Starting PaddleOCR");
+                on_page_progress(0, total_ocr, use_hybrid ? "Starting Hybrid OCR (PaddleOCR + Tesseract)" : "Starting PaddleOCR");
             }
             std::string warm_err;
             if (!get_paddle_session().warm_up(settings, cancel_flag, active_paddle_device, warm_err)) {
-                close_fdoc();
-                res.error = warm_err;
-                return res;
+                if (use_paddle) {
+                    close_fdoc();
+                    res.error = warm_err;
+                    return res;
+                }
+                hybrid_has_paddle = false;
             }
         }
 
-        int num_workers = use_paddle ? 1 : choose_worker_count(settings.ocr_threads, ocr_needed_pages.size());
+        int num_workers = (use_paddle || use_hybrid) ? 1 : choose_worker_count(settings.ocr_threads, ocr_needed_pages.size());
         std::wstring tesseract_exe = utf8_to_wide(settings.tesseract_path);
         const size_t paddle_batch_size = (active_paddle_device.rfind("gpu", 0) == 0) ? 4 : 2;
 
@@ -1498,6 +2048,127 @@ OcrResult ocr_pdf_file(
                     }
                 }
             });
+        } else if (use_winocr) {
+            // Parallel native Windows.Media.Ocr workers
+            std::string pref = !settings.paddle_lang.empty() ? settings.paddle_lang : settings.tesseract_langs;
+            for (int w = 0; w < num_workers; ++w) {
+                workers.emplace_back([&, pref]() {
+                    while (true) {
+                        OcrJob job;
+                        {
+                            std::unique_lock<std::mutex> lk(q_mu);
+                            q_not_empty.wait(lk, [&]() {
+                                return !queue.empty() || producer_done || cancel_flag.load();
+                            });
+                            if (queue.empty()) break;
+                            job = std::move(queue.front());
+                            queue.pop_front();
+                            q_not_full.notify_one();
+                        }
+
+                        if (cancel_flag.load()) {
+                            DeleteFileW(job.img_path.c_str());
+                            continue;
+                        }
+
+                        std::vector<OcrTextBox> wboxes;
+                        std::string page_text, lang_tag, ocr_err;
+                        bool ok = run_winrt_ocr_boxes_internal(job.img_path, pref, wboxes, page_text, lang_tag, ocr_err);
+                        DeleteFileW(job.img_path.c_str());
+
+                        if (ok) {
+                            std::lock_guard<std::mutex> rlk(res_mu);
+                            if (!lang_tag.empty()) active_winocr_lang = lang_tag;
+                            res.pages[job.page_index].raw_text = trim(page_text);
+                            res.ocr_pages++;
+                        } else if (!cancel_flag.load()) {
+                            std::lock_guard<std::mutex> rlk(res_mu);
+                            if (first_error.empty()) first_error = ocr_err;
+                        }
+
+                        int done_now = completed_ocr.fetch_add(1) + 1;
+                        if (on_page_progress && !cancel_flag.load()) {
+                            on_page_progress(done_now, total_ocr, "Windows OCR (" + std::to_string(num_workers) + "x)");
+                        }
+                    }
+                });
+            }
+        } else if (use_hybrid) {
+            // Hybrid Best-of-Both: compares PaddleOCR & Tesseract per page and picks highest Greek/English quality
+            workers.emplace_back([&]() {
+                while (true) {
+                    OcrJob job;
+                    {
+                        std::unique_lock<std::mutex> lk(q_mu);
+                        q_not_empty.wait(lk, [&]() {
+                            return !queue.empty() || producer_done || cancel_flag.load();
+                        });
+                        if (queue.empty()) break;
+                        job = std::move(queue.front());
+                        queue.pop_front();
+                        q_not_full.notify_one();
+                    }
+
+                    if (cancel_flag.load()) {
+                        DeleteFileW(job.img_path.c_str());
+                        continue;
+                    }
+
+                    std::string best_text;
+                    double best_sc = -1.0;
+                    std::string last_err;
+
+                    if (hybrid_has_paddle) {
+                        std::vector<std::string> texts;
+                        std::string dev_used, perr;
+                        if (get_paddle_session().ocr_batch(settings, { job.img_path }, cancel_flag, texts, dev_used, perr) && !texts.empty()) {
+                            if (!dev_used.empty()) active_paddle_device = dev_used;
+                            double sc = score_ocr_text_quality(texts[0], 0.90);
+                            if (sc > best_sc) { best_sc = sc; best_text = texts[0]; }
+                        } else if (!perr.empty()) {
+                            last_err = perr;
+                        }
+                    }
+
+                    if (!cancel_flag.load() && hybrid_has_tess) {
+                        std::string ttext, terr;
+                        if (run_tesseract_on_image(tesseract_exe, job.img_path, settings.tesseract_langs, cancel_flag, ttext, terr)) {
+                            double sc = score_ocr_text_quality(ttext, 0.90);
+                            if (sc > best_sc) { best_sc = sc; best_text = ttext; }
+                        } else if (!terr.empty() && last_err.empty()) {
+                            last_err = terr;
+                        }
+                    }
+
+                    if (!cancel_flag.load() && best_sc < 0.0) {
+                        std::vector<OcrTextBox> wb;
+                        std::string wtext, wtag, werr;
+                        std::string pref = !settings.paddle_lang.empty() ? settings.paddle_lang : settings.tesseract_langs;
+                        if (run_winrt_ocr_boxes_internal(job.img_path, pref, wb, wtext, wtag, werr)) {
+                            best_sc = 0.0;
+                            best_text = wtext;
+                        } else if (!werr.empty() && last_err.empty()) {
+                            last_err = werr;
+                        }
+                    }
+
+                    DeleteFileW(job.img_path.c_str());
+
+                    if (best_sc >= 0.0) {
+                        std::lock_guard<std::mutex> rlk(res_mu);
+                        res.pages[job.page_index].raw_text = trim(best_text);
+                        res.ocr_pages++;
+                    } else if (!cancel_flag.load()) {
+                        std::lock_guard<std::mutex> rlk(res_mu);
+                        if (first_error.empty()) first_error = last_err.empty() ? "Hybrid OCR failed on page." : last_err;
+                    }
+
+                    int done_now = completed_ocr.fetch_add(1) + 1;
+                    if (on_page_progress && !cancel_flag.load()) {
+                        on_page_progress(done_now, total_ocr, "Hybrid OCR (Best-of-Both)");
+                    }
+                }
+            });
         } else {
             // Multi-core parallel Tesseract workers
             for (int w = 0; w < num_workers; ++w) {
@@ -1561,7 +2232,7 @@ OcrResult ocr_pdf_file(
                 rendered = render_pdfium_page_to_bmp_file(
                     fdoc, static_cast<int>(page_idx), settings.render_dpi,
                     settings.ocr_preprocess_scans,
-                    settings.ocr_engine != OcrEngine::PaddleOCR,
+                    active_engine == OcrEngine::Tesseract,
                     tmp_path);
             } else if (winrt_pdf_doc) {
                 try {
@@ -1632,9 +2303,16 @@ OcrResult ocr_pdf_file(
     }
     res.combined_text = combined.str();
 
-    std::string ocr_tag = use_paddle
-        ? ("paddleocr:" + (settings.paddle_lang.empty() ? "el" : settings.paddle_lang) + "[" + active_paddle_device + "]")
-        : ("tesseract:" + settings.tesseract_langs);
+    std::string ocr_tag;
+    if (use_paddle) {
+        ocr_tag = "paddleocr:" + (settings.paddle_lang.empty() ? "el" : settings.paddle_lang) + "[" + active_paddle_device + "]";
+    } else if (use_winocr) {
+        ocr_tag = "winocr:" + (active_winocr_lang.empty() ? "os" : active_winocr_lang);
+    } else if (use_hybrid) {
+        ocr_tag = "hybrid:" + (settings.paddle_lang.empty() ? "el" : settings.paddle_lang);
+    } else {
+        ocr_tag = "tesseract:" + settings.tesseract_langs;
+    }
 
     if (res.embedded_text_pages > 0 && res.ocr_pages > 0) {
         res.engine_used = "pdfium+" + ocr_tag;

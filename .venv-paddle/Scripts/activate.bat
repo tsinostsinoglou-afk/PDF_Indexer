@@ -8,7 +8,7 @@ if defined _OLD_CODEPAGE (
     "%SystemRoot%\System32\chcp.com" 65001 > nul
 )
 
-set VIRTUAL_ENV=C:\Coding\Scanner troubleshoot\.venv-paddle
+set VIRTUAL_ENV=C:\Coding\PDF_Indexer\.venv-paddle
 
 if not defined PROMPT set PROMPT=$P$G
 
